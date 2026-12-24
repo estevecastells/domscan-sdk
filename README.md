@@ -33,3 +33,10 @@ Package registry publication varies by language. Each language README documents 
 - The public packages currently cover 120 public non-session endpoints across availability, DNS, WHOIS, security, pricing, recipes, and intelligence workflows.
 - The committed `manifest/endpoints.json` file is the public endpoint source used to render the generated SDK packages in this repository.
 - Run `node scripts/generate-sdks.mjs` after updating the manifest. Continuous integration verifies that generated clients stay current.
+
+## Related DomScan repositories
+
+- **[domscan-mcp](https://github.com/estevecastells/domscan-mcp)** — Hosted MCP server wrapper for Claude, Cursor, VS Code, Codex and other AI agents
+- **[domscan-cli](https://github.com/estevecastells/domscan-cli)** — Official command-line client for the DomScan Domain Intelligence API
+- **[whois-parser-next](https://github.com/estevecastells/whois-parser-next)** — Community-maintained Ruby WHOIS parser sponsored by DomScan
+- **[awesome-domain-intelligence](https://github.com/estevecastells/awesome-domain-intelligence)** — Curated list of tools, APIs and datasets for DNS, WHOIS/RDAP, SSL and brand protection
