@@ -43,6 +43,7 @@ public sealed class DomScanClient : IDisposable
     private readonly string _userAgent;
     private readonly Dictionary<string, string> _headers;
     private readonly HttpClient _httpClient;
+    private readonly bool _ownsHttpClient;
 
     public AvailabilityService Availability { get; }
     public DnsService Dns { get; }
@@ -65,12 +66,14 @@ public sealed class DomScanClient : IDisposable
         string userAgent = "domscan-csharp/0.3.0"
     )
     {
-        _apiKey = string.IsNullOrWhiteSpace(apiKey)
+        var resolvedKey = string.IsNullOrWhiteSpace(apiKey)
             ? Environment.GetEnvironmentVariable("DOMSCAN_API_KEY")
             : apiKey;
-        _baseUrl = baseUrl.TrimEnd('/');
+        _apiKey = string.IsNullOrWhiteSpace(resolvedKey) ? null : resolvedKey.Trim();
+        _baseUrl = ValidateBaseUrl(baseUrl);
         _userAgent = userAgent;
         _headers = headers != null ? new Dictionary<string, string>(headers) : new Dictionary<string, string>();
+        _ownsHttpClient = httpClient is null;
         _httpClient = httpClient ?? new HttpClient { Timeout = timeout ?? TimeSpan.FromSeconds(10) };
         Availability = new AvailabilityService(this);
         Dns = new DnsService(this);
@@ -103,7 +106,7 @@ public sealed class DomScanClient : IDisposable
                 throw new ArgumentException($"Missing required path parameter: {pathParam}", nameof(parameters));
             }
 
-            requestPath = requestPath.Replace($":{pathParam}", Uri.EscapeDataString(rawValue.ToString() ?? string.Empty));
+            requestPath = ReplacePathParam(requestPath, pathParam, EncodePathSegment(pathParam, rawValue));
             source.Remove(pathParam);
         }
 
@@ -133,6 +136,7 @@ public sealed class DomScanClient : IDisposable
 
         foreach (var header in _headers)
         {
+            request.Headers.Remove(header.Key);
             request.Headers.TryAddWithoutValidation(header.Key, header.Value);
         }
 
@@ -146,12 +150,24 @@ public sealed class DomScanClient : IDisposable
 
         using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var mediaType = response.Content.Headers.ContentType?.MediaType ?? string.Empty;
         JsonNode? payload;
-        try
+        if (string.IsNullOrEmpty(body))
         {
-            payload = JsonNode.Parse(body);
+            payload = JsonValue.Create(string.Empty);
         }
-        catch (JsonException)
+        else if (mediaType.Contains("json", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                payload = JsonNode.Parse(body);
+            }
+            catch (JsonException)
+            {
+                payload = JsonValue.Create(body);
+            }
+        }
+        else
         {
             payload = JsonValue.Create(body);
         }
@@ -161,14 +177,69 @@ public sealed class DomScanClient : IDisposable
             return payload;
         }
 
-        var errorObject = payload?["error"];
+        JsonObject? errorObject = null;
+        if (payload is JsonObject payloadObject)
+        {
+            errorObject = payloadObject["error"] as JsonObject ?? payloadObject;
+        }
+
+        string? errorMessage = null;
+        if (errorObject?["message"] is JsonValue msgValue && msgValue.TryGetValue<string>(out var parsedMessage))
+        {
+            errorMessage = parsedMessage;
+        }
+
+        string? errorCode = null;
+        if (errorObject?["code"] is JsonValue codeValue && codeValue.TryGetValue<string>(out var parsedCode))
+        {
+            errorCode = parsedCode;
+        }
+
         throw new DomScanApiException(
-            errorObject?["message"]?.GetValue<string?>() ?? $"DomScan request failed with status {(int)response.StatusCode}",
+            errorMessage ?? $"DomScan request failed with status {(int)response.StatusCode}",
             (int)response.StatusCode,
-            errorObject?["code"]?.GetValue<string?>(),
+            errorCode,
             payload,
             response.Headers.TryGetValues("x-request-id", out var values) ? values.FirstOrDefault() : null
         );
+    }
+
+    private static string ValidateBaseUrl(string baseUrl)
+    {
+        var trimmed = baseUrl.TrimEnd('/');
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var parsed)
+            || (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps)
+            || string.IsNullOrEmpty(parsed.Host))
+        {
+            throw new ArgumentException($"Invalid baseUrl: {baseUrl}", nameof(baseUrl));
+        }
+        return trimmed;
+    }
+
+    private static string EncodePathSegment(string pathParam, object rawValue)
+    {
+        var raw = rawValue.ToString() ?? string.Empty;
+        if (raw.Length == 0 || raw == "." || raw == ".."
+            || raw.IndexOfAny(new[] { '/', '\\', '\r', '\n', '\0' }) >= 0)
+        {
+            throw new ArgumentException($"Invalid path parameter: {pathParam}", pathParam);
+        }
+        return Uri.EscapeDataString(raw);
+    }
+
+    private static string ReplacePathParam(string requestPath, string param, string encoded)
+    {
+        var segments = requestPath.Split('/');
+        var placeholder = $":{param}";
+        for (var i = 0; i < segments.Length; i++)
+        {
+            if (segments[i] == placeholder)
+            {
+                segments[i] = encoded;
+                break;
+            }
+        }
+        return string.Join("/", segments);
     }
 
     private static string SerializeQueryValue(object? value)
@@ -188,7 +259,10 @@ public sealed class DomScanClient : IDisposable
 
     public void Dispose()
     {
-        _httpClient.Dispose();
+        if (_ownsHttpClient)
+        {
+            _httpClient.Dispose();
+        }
     }
 }
 

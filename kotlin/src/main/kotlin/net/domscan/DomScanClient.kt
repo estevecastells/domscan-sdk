@@ -31,10 +31,10 @@ class DomScanClient(
     private val timeout: Duration = Duration.ofSeconds(10),
     private val headers: Map<String, String> = emptyMap(),
     private val userAgent: String = "domscan-kotlin/0.3.0",
-    private val httpClient: HttpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()
+    private val httpClient: HttpClient = HttpClient.newBuilder().connectTimeout(timeout).build()
 ) {
-    private val apiKey: String? = apiKey?.takeUnless { it.isBlank() }
-    private val baseUrl: String = baseUrl.trimEnd('/')
+    private val apiKey: String? = apiKey?.trim()?.takeUnless { it.isBlank() }
+    private val baseUrl: String = validateBaseUrl(baseUrl)
 
     val availability: AvailabilityService = AvailabilityService(this)
     val dns: DnsService = DnsService(this)
@@ -55,7 +55,7 @@ class DomScanClient(
         endpoint.pathParams.forEach { pathParam ->
             val value = remaining.remove(pathParam)
                 ?: throw IllegalArgumentException("Missing required path parameter: $pathParam")
-            requestPath = requestPath.replace(":$pathParam", encode(value.toString()))
+            requestPath = replacePathParam(requestPath, pathParam, encodePathSegment(pathParam, value.toString()))
         }
 
         val queryPayload = if (endpoint.hasBody) {
@@ -89,11 +89,11 @@ class DomScanClient(
             requestBuilder.header("X-API-Key", apiKey)
         }
 
-        headers.forEach { (key, value) -> requestBuilder.header(key, value) }
+        headers.forEach { (key, value) -> requestBuilder.setHeader(key, value) }
 
         if (endpoint.hasBody) {
             val bodyPayload = remaining.filterKeys { !endpoint.queryParams.contains(it) && remaining[it] != null }
-            requestBuilder.header("Content-Type", "application/json")
+            requestBuilder.setHeader("Content-Type", "application/json")
             requestBuilder.method(endpoint.method, HttpRequest.BodyPublishers.ofString(toJson(bodyPayload)))
         } else {
             requestBuilder.method(endpoint.method, HttpRequest.BodyPublishers.noBody())
@@ -113,6 +113,37 @@ class DomScanClient(
         )
     }
 
+    private fun validateBaseUrl(value: String): String {
+        val trimmed = value.trimEnd('/')
+        val uri = URI.create(trimmed)
+        val scheme = uri.scheme?.lowercase()
+        if ((scheme != "http" && scheme != "https") || uri.host.isNullOrBlank()) {
+            throw IllegalArgumentException("Invalid baseUrl: $value")
+        }
+        return trimmed
+    }
+
+    private fun encodePathSegment(pathParam: String, raw: String): String {
+        if (raw.isEmpty() || raw == "." || raw == ".."
+            || raw.any { it == '/' || it == '\\' || it == '\r' || it == '\n' || it == '\u0000' }
+        ) {
+            throw IllegalArgumentException("Invalid path parameter: $pathParam")
+        }
+        return URLEncoder.encode(raw, StandardCharsets.UTF_8).replace("+", "%20")
+    }
+
+    private fun replacePathParam(requestPath: String, param: String, encoded: String): String {
+        val segments = requestPath.split("/").toMutableList()
+        val placeholder = ":$param"
+        for (i in segments.indices) {
+            if (segments[i] == placeholder) {
+                segments[i] = encoded
+                break
+            }
+        }
+        return segments.joinToString("/")
+    }
+
     private fun encode(value: String): String = URLEncoder.encode(value, StandardCharsets.UTF_8)
 
     private fun serializeQueryValue(value: Any?): String = when (value) {
@@ -125,26 +156,78 @@ class DomScanClient(
         else -> value.toString()
     }
 
+    private fun quote(value: String): String = buildString(value.length + 2) {
+        append('"')
+        for (ch in value) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\b' -> append("\\b")
+                '\u000C' -> append("\\f")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (ch.code < 0x20) {
+                    append(String.format("\\u%04x", ch.code))
+                } else {
+                    append(ch)
+                }
+            }
+        }
+        append('"')
+    }
+
     private fun toJson(value: Any?): String = when (value) {
         null -> "null"
-        is String -> "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+        is String -> quote(value)
+        is Double -> if (value.isFinite()) value.toString() else "null"
+        is Float -> if (value.isFinite()) value.toString() else "null"
         is Number, is Boolean -> value.toString()
         is Map<*, *> -> value.entries.joinToString(prefix = "{", postfix = "}") { (key, item) ->
-            "\"${key.toString()}\":${toJson(item)}"
+            "${quote(key.toString())}:${toJson(item)}"
         }
         is Iterable<*> -> value.joinToString(prefix = "[", postfix = "]") { item -> toJson(item) }
-        else -> "\"${value.toString()}\""
+        else -> quote(value.toString())
     }
 
     private fun extractJsonField(json: String, field: String): String? {
-        val marker = "\"$field\":\""
-        val start = json.indexOf(marker)
-        if (start < 0) {
+        val key = "\"$field\""
+        var index = 0
+        while (true) {
+            index = json.indexOf(key, index)
+            if (index < 0) return null
+            var pos = index + key.length
+            while (pos < json.length && json[pos].isWhitespace()) pos++
+            if (pos >= json.length || json[pos] != ':') {
+                index = pos
+                continue
+            }
+            pos++
+            while (pos < json.length && json[pos].isWhitespace()) pos++
+            if (pos >= json.length || json[pos] != '"') {
+                index = pos
+                continue
+            }
+            pos++
+            val sb = StringBuilder()
+            while (pos < json.length) {
+                val ch = json[pos++]
+                if (ch == '\\' && pos < json.length) {
+                    when (val escaped = json[pos++]) {
+                        '"', '\\', '/' -> sb.append(escaped)
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        else -> sb.append(escaped)
+                    }
+                } else if (ch == '"') {
+                    return sb.toString()
+                } else {
+                    sb.append(ch)
+                }
+            }
             return null
         }
-        val valueStart = start + marker.length
-        val valueEnd = json.indexOf('"', valueStart)
-        return if (valueEnd < 0) null else json.substring(valueStart, valueEnd)
     }
 }
 
