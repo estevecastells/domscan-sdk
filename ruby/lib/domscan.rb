@@ -28,11 +28,22 @@ module DomScan
     attr_reader :availability, :dns, :domain, :intelligence, :meta, :osint, :pricing, :recipes, :security, :social, :user
 
     def initialize(api_key: ENV["DOMSCAN_API_KEY"], base_url: "https://domscan.net", timeout: 10, headers: {}, user_agent: "domscan-ruby/0.3.0")
-      @api_key = api_key
-      @base_url = base_url.sub(%r{/+$}, "")
+      normalized_key = api_key.nil? ? nil : api_key.to_s.strip
+      normalized_key = nil if normalized_key && normalized_key.empty?
+      validate_header_component!("Authorization", normalized_key) if normalized_key
+      validate_header_component!("User-Agent", user_agent.to_s)
+
+      validated_headers = {}
+      headers.each do |key, value|
+        validate_header_component!(key.to_s, value.to_s)
+        validated_headers[key.to_s] = value.to_s
+      end
+
+      @api_key = normalized_key
+      @base_url = validate_base_url!(base_url)
       @timeout = timeout
-      @headers = headers
-      @user_agent = user_agent
+      @headers = validated_headers
+      @user_agent = user_agent.to_s
       @availability = AvailabilityService.new(self)
       @dns = DnsService.new(self)
       @domain = DomainService.new(self)
@@ -46,19 +57,26 @@ module DomScan
       @user = UserService.new(self)
     end
 
+    def inspect
+      redacted = @api_key ? "[REDACTED]" : "nil"
+      "#<#{self.class}:0x#{format('%016x', object_id << 1)} @base_url=#{@base_url.inspect} @api_key=#{redacted} @timeout=#{@timeout.inspect}>"
+    end
+
     def request(endpoint, params = {})
       endpoint_lookup = lambda do |key|
-        endpoint[key] || endpoint[key.to_sym]
+        endpoint.key?(key) ? endpoint[key] : endpoint[key.to_sym]
       end
 
       request_path = endpoint_lookup.call("path")
       consumed_keys = []
 
       endpoint_lookup.call("pathParams").each do |path_param|
-        value = params[path_param] || params[path_param.to_sym]
-        raise ArgumentError, "Missing required path parameter: #{path_param}" if value.nil?
+        has_key = params.key?(path_param) || params.key?(path_param.to_sym)
+        value = params.key?(path_param) ? params[path_param] : params[path_param.to_sym]
+        raise ArgumentError, "Missing required path parameter: #{path_param}" if !has_key || value.nil?
 
-        request_path = request_path.gsub(":#{path_param}", URI.encode_www_form_component(value.to_s))
+        encoded = encode_path_param!(path_param, value)
+        request_path = request_path.sub(%r{:#{Regexp.escape(path_param)}(?=/|\z)}) { encoded }
         consumed_keys << path_param
         consumed_keys << path_param.to_sym
       end
@@ -98,8 +116,10 @@ module DomScan
       request["Accept"] = "application/json"
       request["User-Agent"] = @user_agent
       request["X-DomScan-SDK"] = @user_agent
-      request["Authorization"] = "Bearer #{@api_key}" if @api_key
-      request["X-API-Key"] = @api_key if @api_key
+      if @api_key && !@api_key.empty?
+        request["Authorization"] = "Bearer #{@api_key}"
+        request["X-API-Key"] = @api_key
+      end
       @headers.each { |key, value| request[key] = value }
 
       if endpoint_lookup.call("hasBody")
@@ -115,7 +135,11 @@ module DomScan
       payload = decode_payload(response.body.to_s, response["content-type"].to_s)
       return payload if response.code.to_i < 400
 
-      error_payload = payload.is_a?(Hash) && payload["error"].is_a?(Hash) ? payload["error"] : {}
+      error_payload = if payload.is_a?(Hash)
+        payload["error"].is_a?(Hash) ? payload["error"] : payload
+      else
+        {}
+      end
       raise APIError.new(
         error_payload["message"] || "DomScan request failed with status #{response.code}",
         status: response.code.to_i,
@@ -127,8 +151,38 @@ module DomScan
 
     private
 
+    def validate_base_url!(base_url)
+      raw = base_url.to_s
+      raise ArgumentError, "Invalid base_url: #{base_url.inspect}" if raw.match?(/[\r\n\0]/)
+
+      uri = URI.parse(raw)
+      unless %w[http https].include?(uri.scheme) && uri.hostname && !uri.hostname.empty?
+        raise ArgumentError, "Invalid base_url: #{base_url.inspect}. Only http and https URLs are supported."
+      end
+
+      raw.sub(%r{/+$}, "")
+    rescue URI::InvalidURIError
+      raise ArgumentError, "Invalid base_url: #{base_url.inspect}"
+    end
+
+    def validate_header_component!(name, value)
+      if name.match?(/[\r\n\0]/) || value.match?(/[\r\n\0]/)
+        raise ArgumentError, "Invalid control character in header: #{name}"
+      end
+    end
+
+    def encode_path_param!(path_param, value)
+      raw = value.to_s
+      if raw.empty? || raw == "." || raw == ".." || raw.match?(%r{[/\\\r\n\0]})
+        raise ArgumentError, "Invalid path parameter: #{path_param}"
+      end
+
+      URI.encode_www_form_component(raw).gsub("+", "%20")
+    end
+
     def decode_payload(body, content_type)
-      return body unless content_type.include?("application/json")
+      return "" if body.empty?
+      return body unless content_type.downcase.include?("json")
 
       JSON.parse(body)
     rescue JSON::ParserError
