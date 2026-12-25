@@ -47,18 +47,76 @@ pub struct DomScanClient {
 
 impl DomScanClient {
     pub fn new(api_key: Option<String>) -> Self {
-        let resolved_api_key = api_key.or_else(|| env::var("DOMSCAN_API_KEY").ok());
+        Self::with_base_url(api_key, "https://domscan.net")
+            .expect("default DomScan base URL must be valid")
+    }
+
+    pub fn with_base_url(
+        api_key: Option<String>,
+        base_url: impl Into<String>,
+    ) -> Result<Self, DomScanError> {
+        let raw_base = base_url.into();
+        let trimmed_base = raw_base.trim_end_matches('/').to_string();
+        let parsed = reqwest::Url::parse(&trimmed_base).map_err(|_| DomScanError {
+            status: 0,
+            code: Some("SDK_INVALID_URL".to_string()),
+            message: format!("Invalid base_url: {}", raw_base),
+            details: None,
+            request_id: None,
+        })?;
+        if (parsed.scheme() != "http" && parsed.scheme() != "https") || parsed.host_str().is_none()
+        {
+            return Err(DomScanError {
+                status: 0,
+                code: Some("SDK_INVALID_URL".to_string()),
+                message: format!("Invalid base_url scheme or host: {}", raw_base),
+                details: None,
+                request_id: None,
+            });
+        }
+
+        let resolved_api_key = api_key
+            .or_else(|| env::var("DOMSCAN_API_KEY").ok())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("stopped after 10 redirects");
+            }
+            let next = attempt.url();
+            if next.scheme() != "http" && next.scheme() != "https" {
+                return attempt.error("blocked redirect to unsupported scheme");
+            }
+            if let Some(previous) = attempt.previous().last() {
+                if previous.origin() != next.origin() {
+                    return attempt.error("blocked cross-origin redirect");
+                }
+            }
+            attempt.follow()
+        });
+
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(redirect_policy)
             .build()
-            .expect("failed to build reqwest client");
+            .map_err(|error| DomScanError {
+                status: 0,
+                code: Some("SDK_CLIENT_INIT".to_string()),
+                message: error.to_string(),
+                details: None,
+                request_id: None,
+            })?;
+
         let inner = InnerClient {
             api_key: resolved_api_key,
-            base_url: "https://domscan.net".to_string(),
+            base_url: trimmed_base,
             user_agent: "domscan-rust/0.3.0".to_string(),
             http_client,
         };
-        Self { inner: Arc::new(inner) }
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
     }
 
     pub fn availability(&self) -> AvailabilityService {
@@ -114,6 +172,7 @@ impl InnerClient {
         for path_param in endpoint.path_params.iter() {
             let value = remaining
                 .remove(path_param)
+                .filter(|v| !v.is_null())
                 .ok_or_else(|| DomScanError {
                     status: 0,
                     code: None,
@@ -122,8 +181,23 @@ impl InnerClient {
                     request_id: None,
                 })?;
             let serialized = serialize_query_value(&value);
+            if serialized.is_empty()
+                || serialized == "."
+                || serialized == ".."
+                || serialized
+                    .chars()
+                    .any(|ch| matches!(ch, '/' | '\\' | '\r' | '\n' | '\0'))
+            {
+                return Err(DomScanError {
+                    status: 0,
+                    code: Some("SDK_INVALID_PARAM".to_string()),
+                    message: format!("Invalid path parameter: {}", path_param),
+                    details: None,
+                    request_id: None,
+                });
+            }
             let encoded = urlencoding::encode(&serialized);
-            request_path = request_path.replace(&format!(":{}", path_param), encoded.as_ref());
+            request_path = replace_path_param(&request_path, path_param, encoded.as_ref());
         }
 
         let query_payload = if endpoint.has_body {
@@ -177,6 +251,12 @@ impl InnerClient {
         })?;
 
         let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let request_id = response
             .headers()
             .get("x-request-id")
@@ -190,24 +270,53 @@ impl InnerClient {
             request_id: request_id.clone(),
         })?;
 
-        let payload = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text.clone()));
+        let payload = if text.is_empty() {
+            Value::String(String::new())
+        } else if content_type.contains("json") {
+            serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text.clone()))
+        } else {
+            Value::String(text.clone())
+        };
         if status < 400 {
             return Ok(payload);
         }
 
-        let nested = payload.get("error");
+        let error_obj = payload
+            .get("error")
+            .filter(|value| value.is_object())
+            .unwrap_or(&payload);
         Err(DomScanError {
             status,
-            code: nested.and_then(|value| value.get("code")).and_then(Value::as_str).map(|value| value.to_string()),
-            message: nested
-                .and_then(|value| value.get("message"))
+            code: error_obj
+                .get("code")
                 .and_then(Value::as_str)
-                .unwrap_or_else(|| "DomScan request failed")
-                .to_string(),
+                .map(|value| value.to_string()),
+            message: error_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| format!("DomScan request failed with status {}", status)),
             details: Some(payload),
             request_id,
         })
     }
+}
+
+fn replace_path_param(request_path: &str, param: &str, encoded: &str) -> String {
+    let placeholder = format!(":{}", param);
+    let mut replaced = false;
+    request_path
+        .split('/')
+        .map(|segment| {
+            if !replaced && segment == placeholder {
+                replaced = true;
+                encoded
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn serialize_query_value(value: &Value) -> String {
@@ -218,7 +327,12 @@ fn serialize_query_value(value: &Value) -> String {
         }
         Value::Number(value) => value.to_string(),
         Value::String(value) => value.clone(),
-        Value::Array(values) => values.iter().map(serialize_query_value).collect::<Vec<_>>().join(","),
+        Value::Array(values) => values
+            .iter()
+            .filter(|item| !item.is_null())
+            .map(serialize_query_value)
+            .collect::<Vec<_>>()
+            .join(","),
         Value::Object(_) => value.to_string(),
     }
 }

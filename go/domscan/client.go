@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -72,13 +73,13 @@ func NewClient(config *Config) *Client {
 	baseURL := "https://domscan.net"
 	timeout := 10 * time.Second
 	headers := map[string]string{}
-	apiKey := os.Getenv("DOMSCAN_API_KEY")
+	apiKey := strings.TrimSpace(os.Getenv("DOMSCAN_API_KEY"))
 	userAgent := "domscan-go/0.3.0"
 	var httpClient *http.Client
 
 	if config != nil {
 		if config.APIKey != "" {
-			apiKey = config.APIKey
+			apiKey = strings.TrimSpace(config.APIKey)
 		}
 		if config.BaseURL != "" {
 			baseURL = strings.TrimRight(config.BaseURL, "/")
@@ -87,7 +88,10 @@ func NewClient(config *Config) *Client {
 			timeout = config.Timeout
 		}
 		if config.Headers != nil {
-			headers = config.Headers
+			headers = make(map[string]string, len(config.Headers))
+			for k, v := range config.Headers {
+				headers[k] = v
+			}
 		}
 		if config.UserAgent != "" {
 			userAgent = config.UserAgent
@@ -96,7 +100,10 @@ func NewClient(config *Config) *Client {
 	}
 
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: timeout}
+		httpClient = &http.Client{
+			Timeout:       timeout,
+			CheckRedirect: safeCheckRedirect,
+		}
 	}
 
 	client := &Client{
@@ -122,7 +129,57 @@ func NewClient(config *Config) *Client {
 	return client
 }
 
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+func safeCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	scheme := strings.ToLower(req.URL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("blocked redirect to unsupported scheme: %s", req.URL.Scheme)
+	}
+	if len(via) > 0 && (!sameOrigin(via[0].URL, req.URL) || !sameOrigin(via[len(via)-1].URL, req.URL)) {
+		req.Header.Del("Authorization")
+		req.Header.Del("X-API-Key")
+		req.Header.Del("Proxy-Authorization")
+		req.Header.Del("Cookie")
+	}
+	return nil
+}
+
+func replacePathParam(requestPath, param, encoded string) string {
+	segments := strings.Split(requestPath, "/")
+	placeholder := ":" + param
+	for i, segment := range segments {
+		if segment == placeholder {
+			segments[i] = encoded
+			break
+		}
+	}
+	return strings.Join(segments, "/")
+}
+
 func (c *Client) request(ctx context.Context, endpoint endpointDefinition, params Params) (any, error) {
+	parsedBase, err := url.Parse(c.baseURL)
+	if err != nil || (parsedBase.Scheme != "http" && parsedBase.Scheme != "https") || parsedBase.Host == "" {
+		return nil, fmt.Errorf("invalid base URL: %s", c.baseURL)
+	}
+
 	requestPath := endpoint.Path
 	consumedKeys := map[string]bool{}
 
@@ -131,7 +188,11 @@ func (c *Client) request(ctx context.Context, endpoint endpointDefinition, param
 		if !ok || value == nil {
 			return nil, fmt.Errorf("missing required path parameter: %s", pathParam)
 		}
-		requestPath = strings.ReplaceAll(requestPath, ":"+pathParam, url.PathEscape(fmt.Sprint(value)))
+		raw := fmt.Sprint(value)
+		if raw == "" || raw == "." || raw == ".." || strings.ContainsAny(raw, "/\\\r\n\x00") {
+			return nil, fmt.Errorf("invalid path parameter: %s", pathParam)
+		}
+		requestPath = replacePathParam(requestPath, pathParam, url.PathEscape(raw))
 		consumedKeys[pathParam] = true
 	}
 
@@ -227,13 +288,15 @@ func (c *Client) request(ctx context.Context, endpoint endpointDefinition, param
 			RequestID: response.Header.Get("X-Request-Id"),
 		}
 		if parsed, ok := payload.(map[string]any); ok {
+			errorObj := parsed
 			if nested, ok := parsed["error"].(map[string]any); ok {
-				if code, ok := nested["code"].(string); ok {
-					apiError.Code = code
-				}
-				if message, ok := nested["message"].(string); ok {
-					apiError.Message = message
-				}
+				errorObj = nested
+			}
+			if code, ok := errorObj["code"].(string); ok {
+				apiError.Code = code
+			}
+			if message, ok := errorObj["message"].(string); ok {
+				apiError.Message = message
 			}
 		}
 		return nil, apiError
@@ -243,7 +306,10 @@ func (c *Client) request(ctx context.Context, endpoint endpointDefinition, param
 }
 
 func decodePayload(payload []byte, contentType string) any {
-	if strings.Contains(contentType, "application/json") {
+	if len(payload) == 0 {
+		return ""
+	}
+	if strings.Contains(strings.ToLower(contentType), "json") {
 		var decoded any
 		if err := json.Unmarshal(payload, &decoded); err == nil {
 			return decoded
@@ -253,6 +319,10 @@ func decodePayload(payload []byte, contentType string) any {
 }
 
 func serializeQueryValue(value any) string {
+	if value == nil {
+		return ""
+	}
+
 	switch typed := value.(type) {
 	case string:
 		return typed
@@ -261,17 +331,21 @@ func serializeQueryValue(value any) string {
 			return "true"
 		}
 		return "false"
-	case fmt.Stringer:
-		return typed.String()
 	case time.Time:
 		return typed.Format(time.RFC3339)
+	case fmt.Stringer:
+		return typed.String()
 	}
 
 	rv := reflect.ValueOf(value)
 	if rv.IsValid() && (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) {
 		parts := make([]string, 0, rv.Len())
 		for i := 0; i < rv.Len(); i++ {
-			parts = append(parts, serializeQueryValue(rv.Index(i).Interface()))
+			elem := rv.Index(i)
+			if !elem.IsValid() || (elem.Kind() == reflect.Interface && elem.IsNil()) {
+				continue
+			}
+			parts = append(parts, serializeQueryValue(elem.Interface()))
 		}
 		return strings.Join(parts, ",")
 	}

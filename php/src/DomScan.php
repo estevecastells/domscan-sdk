@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace DomScan;
 
+use InvalidArgumentException;
 use RuntimeException;
 
 final class ApiException extends RuntimeException
@@ -52,11 +53,24 @@ final class Client
         array $headers = [],
         string $userAgent = 'domscan-php/0.3.0'
     ) {
-        $this->apiKey = $apiKey ?? (getenv('DOMSCAN_API_KEY') ?: '');
-        $this->baseUrl = rtrim($baseUrl, '/');
+        $resolvedApiKey = trim($apiKey ?? (getenv('DOMSCAN_API_KEY') ?: ''));
+        if ($resolvedApiKey !== '') {
+            $this->validateHeaderComponent('Authorization', $resolvedApiKey);
+        }
+        $this->validateHeaderComponent('User-Agent', $userAgent);
+        $validatedHeaders = [];
+        foreach ($headers as $key => $value) {
+            $name = (string) $key;
+            $val = (string) $value;
+            $this->validateHeaderComponent($name, $val);
+            $validatedHeaders[$name] = $val;
+        }
+
+        $this->apiKey = $resolvedApiKey;
+        $this->baseUrl = $this->validateBaseUrl($baseUrl);
         $this->timeout = $timeout;
         $this->userAgent = $userAgent;
-        $this->defaultHeaders = $headers;
+        $this->defaultHeaders = $validatedHeaders;
         $this->availability = new AvailabilityService($this);
         $this->dns = new DnsService($this);
         $this->domain = new DomainService($this);
@@ -68,6 +82,16 @@ final class Client
         $this->security = new SecurityService($this);
         $this->social = new SocialService($this);
         $this->user = new UserService($this);
+    }
+
+    public function __debugInfo(): array
+    {
+        return [
+            'apiKey' => $this->apiKey !== '' ? '[REDACTED]' : '',
+            'baseUrl' => $this->baseUrl,
+            'timeout' => $this->timeout,
+            'userAgent' => $this->userAgent,
+        ];
     }
 
     public function availability(): AvailabilityService
@@ -135,7 +159,13 @@ final class Client
                 throw new RuntimeException("Missing required path parameter: {$pathParam}");
             }
 
-            $requestPath = str_replace(':' . $pathParam, rawurlencode((string) $params[$pathParam]), $requestPath);
+            $encoded = $this->encodePathParam($pathParam, $params[$pathParam]);
+            $requestPath = preg_replace_callback(
+                '/:' . preg_quote($pathParam, '/') . '(?=\/|$)/',
+                static fn (): string => $encoded,
+                $requestPath,
+                1
+            ) ?? $requestPath;
             $consumedKeys[$pathParam] = true;
         }
 
@@ -195,6 +225,7 @@ final class Client
             CURLOPT_CONNECTTIMEOUT => $this->timeout,
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_HEADER => true,
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
         ]);
 
         if ($body !== null) {
@@ -218,21 +249,25 @@ final class Client
             curl_close($handle);
         }
 
-        $payload = $this->decodePayload($bodyText);
+        $headerBlocks = preg_split("/\r\n\r\n/", trim($headerText)) ?: [$headerText];
+        $finalHeaderBlock = end($headerBlocks);
+        $contentType = '';
+        $requestId = null;
+        foreach (explode("\r\n", is_string($finalHeaderBlock) ? $finalHeaderBlock : '') as $headerLine) {
+            if (stripos($headerLine, 'content-type:') === 0) {
+                $contentType = trim(substr($headerLine, 13));
+            } elseif (stripos($headerLine, 'x-request-id:') === 0) {
+                $requestId = trim(substr($headerLine, 13));
+            }
+        }
+
+        $payload = $this->decodePayload($bodyText, $contentType);
         if ($status < 400) {
             return $payload;
         }
 
-        $requestId = null;
-        foreach (explode("\r\n", $headerText) as $headerLine) {
-            if (stripos($headerLine, 'x-request-id:') === 0) {
-                $requestId = trim(substr($headerLine, 13));
-                break;
-            }
-        }
-
-        $errorPayload = is_array($payload) && isset($payload['error']) && is_array($payload['error'])
-            ? $payload['error']
+        $errorPayload = is_array($payload)
+            ? (isset($payload['error']) && is_array($payload['error']) ? $payload['error'] : $payload)
             : [];
 
         throw new ApiException(
@@ -244,10 +279,44 @@ final class Client
         );
     }
 
-    private function decodePayload(string $body): mixed
+    private function validateBaseUrl(string $baseUrl): string
+    {
+        if (preg_match('/[\r\n\0]/', $baseUrl) === 1) {
+            throw new InvalidArgumentException("Invalid baseUrl: {$baseUrl}");
+        }
+        $parsed = parse_url($baseUrl);
+        $scheme = strtolower((string) ($parsed['scheme'] ?? ''));
+        $host = (string) ($parsed['host'] ?? '');
+        if (!in_array($scheme, ['http', 'https'], true) || $host === '') {
+            throw new InvalidArgumentException("Invalid baseUrl: {$baseUrl}. Only http and https URLs are supported.");
+        }
+        return rtrim($baseUrl, '/');
+    }
+
+    private function validateHeaderComponent(string $name, string $value): void
+    {
+        if (preg_match('/[\r\n\0]/', $name) === 1 || preg_match('/[\r\n\0]/', $value) === 1) {
+            throw new InvalidArgumentException("Invalid control character in header: {$name}");
+        }
+    }
+
+    private function encodePathParam(string $pathParam, mixed $value): string
+    {
+        $raw = (string) $value;
+        if ($raw === '' || $raw === '.' || $raw === '..' || preg_match('/[\/\\\r\n\0]/', $raw) === 1) {
+            throw new InvalidArgumentException("Invalid path parameter: {$pathParam}");
+        }
+        return rawurlencode($raw);
+    }
+
+    private function decodePayload(string $body, string $contentType = 'application/json'): mixed
     {
         if ($body === '') {
             return '';
+        }
+
+        if ($contentType !== '' && stripos($contentType, 'json') === false) {
+            return $body;
         }
 
         try {
@@ -260,7 +329,11 @@ final class Client
     private function serializeQueryValue(mixed $value): string
     {
         if (is_array($value)) {
-            return implode(',', array_map(fn ($item) => $this->serializeQueryValue($item), $value));
+            if (!array_is_list($value)) {
+                return json_encode($value, JSON_THROW_ON_ERROR);
+            }
+            $filtered = array_filter($value, static fn ($item): bool => $item !== null);
+            return implode(',', array_map(fn ($item) => $this->serializeQueryValue($item), $filtered));
         }
 
         if (is_bool($value)) {
