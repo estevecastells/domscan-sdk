@@ -128,7 +128,40 @@ function resolveApiKey(apiKey?: string): string | undefined {
 }
 
 function normalizeBaseUrl(baseUrl: string): string {
-  return baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw new Error(`Invalid baseUrl: ${baseUrl}`);
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Invalid baseUrl protocol: ${parsed.protocol}`);
+  }
+
+  return baseUrl.replace(/\/+$/, '');
+}
+
+function encodePathParam(pathParam: string, value: QueryValue): string {
+  const raw = String(value);
+  if (raw.length === 0 || raw === '.' || raw === '..' || /[/\\\r\n\0]/.test(raw)) {
+    throw new Error(`Invalid path parameter: ${pathParam}`);
+  }
+  return encodeURIComponent(raw);
+}
+
+function validateTimeout(timeout: number): number {
+  if (!Number.isFinite(timeout) || timeout <= 0) {
+    throw new Error(`Invalid timeout: ${timeout}. Timeout must be a positive finite number.`);
+  }
+  return timeout;
+}
+
+function normalizeMaxRetries(maxRetries: number | undefined, fallback: number): number {
+  if (maxRetries === undefined || !Number.isFinite(maxRetries)) {
+    return fallback;
+  }
+  return Math.max(0, Math.floor(maxRetries));
 }
 
 function serializeScalar(value: Exclude<QueryValue, QueryValue[] | Record<string, unknown>>): string {
@@ -230,10 +263,12 @@ function optionalInteger(headers: Headers, name: string): number | undefined {
 }
 
 function retryAfterSeconds(headers: Headers): number | undefined {
-  const raw = headers.get('retry-after');
+  const raw = headers.get('retry-after')?.trim();
   if (!raw) return undefined;
-  const seconds = Number.parseInt(raw, 10);
-  if (Number.isFinite(seconds) && seconds >= 0) return seconds;
+  if (/^\d+$/.test(raw)) {
+    const seconds = Number.parseInt(raw, 10);
+    return Number.isSafeInteger(seconds) ? seconds : undefined;
+  }
   const date = Date.parse(raw);
   if (!Number.isFinite(date)) return undefined;
   return Math.max(0, Math.ceil((date - Date.now()) / 1_000));
@@ -241,10 +276,11 @@ function retryAfterSeconds(headers: Headers): number | undefined {
 
 function responseMetadata(headers: Headers): DomScanResponseMetadata {
   const responseTime = headers.get('x-response-time');
+  const parsedResponseTime = responseTime ? Number.parseFloat(responseTime) : Number.NaN;
   return {
     requestId: headers.get('x-request-id') || undefined,
     apiVersion: headers.get('x-api-version') || undefined,
-    responseTimeMs: responseTime ? Number.parseFloat(responseTime) : undefined,
+    responseTimeMs: Number.isFinite(parsedResponseTime) ? parsedResponseTime : undefined,
     credits: {
       requested: optionalInteger(headers, 'x-credits-requested'),
       charged: optionalInteger(headers, 'x-credits-charged'),
@@ -262,18 +298,29 @@ function responseMetadata(headers: Headers): DomScanResponseMetadata {
   };
 }
 
+function createAbortedError(reason: unknown): DomScanAPIError {
+  return new DomScanAPIError('Request aborted', {
+    status: 0,
+    code: 'SDK_ABORTED',
+    type: 'request_error',
+    retryable: false,
+    details: reason,
+  });
+}
+
 function wait(delayMs: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(signal.reason);
+  if (signal?.aborted) return Promise.reject(createAbortedError(signal.reason));
+  const boundedDelay = Math.max(0, Math.min(delayMs, 2_147_483_647));
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(resolve, delayMs);
-    signal?.addEventListener(
-      'abort',
-      () => {
-        clearTimeout(timeout);
-        reject(signal.reason);
-      },
-      { once: true }
-    );
+    const onAbort = () => {
+      clearTimeout(timeout);
+      reject(createAbortedError(signal?.reason));
+    };
+    const timeout = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, boundedDelay);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -327,12 +374,12 @@ export class DomScan {
     }
 
     this.apiKey = resolveApiKey(options.apiKey);
-    this.baseUrl = normalizeBaseUrl(options.baseUrl || 'https://domscan.net');
-    this.timeout = options.timeout ?? 10_000;
+    this.baseUrl = normalizeBaseUrl(options.baseUrl ?? 'https://domscan.net');
+    this.timeout = validateTimeout(options.timeout ?? 10_000);
     this.userAgent = options.userAgent ?? `domscan-node/${VERSION}`;
     this.fetchImpl = fetchImpl;
     this.defaultHeaders = options.headers ?? {};
-    this.maxRetries = Math.max(0, options.maxRetries ?? 2);
+    this.maxRetries = normalizeMaxRetries(options.maxRetries, 2);
 
     Object.assign(this, createServices((endpoint, params, requestOptions) => this.request(endpoint, params, requestOptions)));
   }
@@ -351,7 +398,11 @@ export class DomScan {
         throw new Error(`Missing required path parameter: ${pathParam}`);
       }
 
-      requestPath = requestPath.replace(`:${pathParam}`, encodeURIComponent(String(value)));
+      const encoded = encodePathParam(pathParam, value);
+      const pattern = new RegExp(
+        `:${pathParam.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=/|$)`
+      );
+      requestPath = requestPath.replace(pattern, () => encoded);
       consumedKeys.add(pathParam);
     }
 
@@ -401,18 +452,19 @@ export class DomScan {
       body = JSON.stringify(bodyPayload || {});
     }
 
-    const timeoutMs = options.timeout ?? this.timeout;
+    const timeoutMs = validateTimeout(options.timeout ?? this.timeout);
     const externalSignal = options.signal;
 
     if (options.idempotencyKey) {
       headers.set('idempotency-key', options.idempotencyKey);
     }
 
-    const maxRetries = Math.max(0, options.maxRetries ?? this.maxRetries);
+    const maxRetries = normalizeMaxRetries(options.maxRetries, this.maxRetries);
     const safelyRetryable = endpoint.method === 'GET' || Boolean(options.idempotencyKey);
 
     for (let attempt = 0; ; attempt += 1) {
       const controller = new AbortController();
+      let timedOut = false;
       let externalAbortListener: (() => void) | undefined;
       if (externalSignal) {
         if (externalSignal.aborted) {
@@ -422,10 +474,10 @@ export class DomScan {
           externalSignal.addEventListener('abort', externalAbortListener, { once: true });
         }
       }
-      const timeoutId = setTimeout(
-        () => controller.abort(new DOMException('Request timed out', 'AbortError')),
-        timeoutMs
-      );
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort(new DOMException('Request timed out', 'AbortError'));
+      }, timeoutMs);
 
       try {
         const response = await this.fetchImpl(url, {
@@ -434,7 +486,7 @@ export class DomScan {
             body,
             signal: controller.signal,
         });
-        const contentType = response.headers.get('content-type') || '';
+        const contentType = (response.headers.get('content-type') || '').toLowerCase();
         const responseBody = await response.text();
         let payload: unknown = responseBody;
         if (responseBody && contentType.includes('json')) {
@@ -468,15 +520,12 @@ export class DomScan {
       } catch (error) {
         if (error instanceof DomScanAPIError) throw error;
         if (externalSignal?.aborted) {
-          throw new DomScanAPIError('Request aborted', {
-            status: 0,
-            code: 'SDK_ABORTED',
-            type: 'request_error',
-            retryable: false,
-            details: externalSignal.reason || error,
-          });
+          throw createAbortedError(externalSignal.reason || error);
         }
-        if (error instanceof Error && error.name === 'AbortError') {
+        if (
+          timedOut ||
+          (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError'))
+        ) {
           if (safelyRetryable && attempt < maxRetries) {
             await wait(Math.min(8_000, 250 * 2 ** attempt), externalSignal);
             continue;
@@ -525,7 +574,10 @@ export class DomScan {
       errorPayload && typeof errorPayload.type === 'string' ? errorPayload.type : undefined;
     const retryable = Boolean(errorPayload?.retryable);
     const retryAfter =
-      errorPayload && typeof errorPayload.retry_after === 'number'
+      errorPayload &&
+      typeof errorPayload.retry_after === 'number' &&
+      Number.isFinite(errorPayload.retry_after) &&
+      errorPayload.retry_after >= 0
         ? errorPayload.retry_after
         : retryAfterSeconds(response.headers);
     const docsUrl =
