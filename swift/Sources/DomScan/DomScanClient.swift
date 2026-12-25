@@ -17,6 +17,10 @@ public struct DomScanAPIError: Error {
 }
 
 public final class DomScanClient {
+    private static let pathSegmentAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+
     private let apiKey: String?
     private let baseURL: String
     private let timeout: TimeInterval
@@ -42,7 +46,8 @@ public final class DomScanClient {
         headers: [String: String] = [:],
         userAgent: String = "domscan-swift/0.3.0"
     ) {
-        self.apiKey = apiKey
+        let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.apiKey = (trimmedKey?.isEmpty == false) ? trimmedKey : nil
         self.baseURL = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         self.timeout = timeout
         self.headers = headers
@@ -50,6 +55,20 @@ public final class DomScanClient {
     }
 
     func request(endpoint: EndpointDefinition, params: [String: Any?]) async throws -> Any {
+        guard let parsedBase = URL(string: baseURL),
+              let scheme = parsedBase.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = parsedBase.host,
+              !host.isEmpty else {
+            throw DomScanAPIError(
+                status: 0,
+                code: "SDK_INVALID_URL",
+                message: "Invalid baseURL: \(baseURL)",
+                details: baseURL,
+                requestId: nil
+            )
+        }
+
         var requestPath = endpoint.path
         var remaining = params
 
@@ -57,10 +76,20 @@ public final class DomScanClient {
             guard let rawValue = remaining.removeValue(forKey: pathParam) ?? nil else {
                 throw NSError(domain: "DomScan", code: 0, userInfo: [NSLocalizedDescriptionKey: "Missing required path parameter: \(pathParam)"])
             }
-            requestPath = requestPath.replacingOccurrences(of: ":\(pathParam)", with: String(describing: rawValue).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "")
+            let encoded = try encodePathSegment(pathParam: pathParam, value: rawValue)
+            requestPath = replacePathParam(requestPath, param: pathParam, encoded: encoded)
         }
 
-        var components = URLComponents(string: baseURL + requestPath)!
+        guard var components = URLComponents(string: baseURL + requestPath) else {
+            throw DomScanAPIError(
+                status: 0,
+                code: "SDK_INVALID_URL",
+                message: "Invalid request URL",
+                details: baseURL + requestPath,
+                requestId: nil
+            )
+        }
+
         let queryPayload: [String: Any?]
         if endpoint.hasBody {
             queryPayload = remaining.filter { endpoint.queryParams.contains($0.key) && $0.value != nil }
@@ -75,7 +104,17 @@ public final class DomScanClient {
             }
         }
 
-        var request = URLRequest(url: components.url!)
+        guard let url = components.url else {
+            throw DomScanAPIError(
+                status: 0,
+                code: "SDK_INVALID_URL",
+                message: "Failed to construct request URL",
+                details: baseURL + requestPath,
+                requestId: nil
+            )
+        }
+
+        var request = URLRequest(url: url)
         request.httpMethod = endpoint.method
         request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -90,21 +129,31 @@ public final class DomScanClient {
         }
 
         if endpoint.hasBody {
-            let bodyPayload = remaining.filter { !endpoint.queryParams.contains($0.key) && $0.value != nil }
-                .mapValues { $0! }
+            let bodyPayload = remaining
+                .filter { !endpoint.queryParams.contains($0.key) }
+                .compactMapValues { $0 }
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: bodyPayload, options: [])
         }
 
         let (data, response) = try await URLSession.shared.data(for: request)
-        let httpResponse = response as! HTTPURLResponse
-        let payload = decodePayload(data)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw DomScanAPIError(
+                status: 0,
+                code: "SDK_INVALID_RESPONSE",
+                message: "Expected HTTP response from DomScan API",
+                details: "",
+                requestId: nil
+            )
+        }
+        let contentType = httpResponse.value(forHTTPHeaderField: "content-type") ?? ""
+        let payload = decodePayload(data, contentType: contentType)
         if httpResponse.statusCode < 400 {
             return payload
         }
 
         let errorObject = payload as? [String: Any]
-        let nested = errorObject?["error"] as? [String: Any]
+        let nested = (errorObject?["error"] as? [String: Any]) ?? errorObject
         throw DomScanAPIError(
             status: httpResponse.statusCode,
             code: nested?["code"] as? String,
@@ -114,8 +163,45 @@ public final class DomScanClient {
         )
     }
 
-    private func decodePayload(_ data: Data) -> Any {
-        (try? JSONSerialization.jsonObject(with: data, options: [])) ?? String(data: data, encoding: .utf8) ?? ""
+    private func encodePathSegment(pathParam: String, value: Any) throws -> String {
+        let raw = String(describing: value)
+        if raw.isEmpty || raw == "." || raw == ".."
+            || raw.contains("/") || raw.contains("\\")
+            || raw.contains("\r") || raw.contains("\n") || raw.contains("\0") {
+            throw NSError(
+                domain: "DomScan",
+                code: 0,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid path parameter: \(pathParam)"]
+            )
+        }
+        guard let encoded = raw.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowed) else {
+            throw NSError(
+                domain: "DomScan",
+                code: 0,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid path parameter: \(pathParam)"]
+            )
+        }
+        return encoded
+    }
+
+    private func replacePathParam(_ requestPath: String, param: String, encoded: String) -> String {
+        var segments = requestPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        let placeholder = ":\(param)"
+        if let index = segments.firstIndex(of: placeholder) {
+            segments[index] = encoded
+        }
+        return segments.joined(separator: "/")
+    }
+
+    private func decodePayload(_ data: Data, contentType: String) -> Any {
+        if data.isEmpty {
+            return ""
+        }
+        if contentType.lowercased().contains("json"),
+           let json = try? JSONSerialization.jsonObject(with: data, options: []) {
+            return json
+        }
+        return String(data: data, encoding: .utf8) ?? ""
     }
 
     private func serializeQueryValue(_ value: Any) -> String {

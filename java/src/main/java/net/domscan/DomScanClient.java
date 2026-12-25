@@ -40,8 +40,9 @@ public final class DomScanClient {
     }
 
     private DomScanClient(Builder builder) {
-        this.apiKey = builder.apiKey != null ? builder.apiKey : System.getenv("DOMSCAN_API_KEY");
-        this.baseUrl = trimTrailingSlash(builder.baseUrl != null ? builder.baseUrl : "https://domscan.net");
+        String resolvedKey = builder.apiKey != null ? builder.apiKey : System.getenv("DOMSCAN_API_KEY");
+        this.apiKey = resolvedKey != null && !resolvedKey.isBlank() ? resolvedKey.trim() : null;
+        this.baseUrl = validateBaseUrl(builder.baseUrl != null ? builder.baseUrl : "https://domscan.net");
         this.timeout = builder.timeout != null ? builder.timeout : Duration.ofSeconds(10);
         this.userAgent = builder.userAgent != null ? builder.userAgent : "domscan-java/0.3.0";
         this.httpClient = builder.httpClient != null ? builder.httpClient : HttpClient.newBuilder().connectTimeout(this.timeout).build();
@@ -69,7 +70,7 @@ public final class DomScanClient {
             if (value == null) {
                 throw new IllegalArgumentException("Missing required path parameter: " + pathParam);
             }
-            requestPath = requestPath.replace(":" + pathParam, encode(value));
+            requestPath = replacePathParam(requestPath, pathParam, encodePathSegment(pathParam, value));
             consumedKeys.put(pathParam, true);
         }
 
@@ -114,7 +115,7 @@ public final class DomScanClient {
         }
 
         for (Map.Entry<String, String> header : defaultHeaders.entrySet()) {
-            requestBuilder.header(header.getKey(), header.getValue());
+            requestBuilder.setHeader(header.getKey(), header.getValue());
         }
 
         if (endpoint.hasBody) {
@@ -124,7 +125,7 @@ public final class DomScanClient {
                     bodyPayload.put(entry.getKey(), entry.getValue());
                 }
             }
-            requestBuilder.header("Content-Type", "application/json");
+            requestBuilder.setHeader("Content-Type", "application/json");
             requestBuilder.method(endpoint.method, HttpRequest.BodyPublishers.ofString(toJson(bodyPayload)));
         } else {
             requestBuilder.method(endpoint.method, HttpRequest.BodyPublishers.noBody());
@@ -145,8 +146,36 @@ public final class DomScanClient {
         );
     }
 
-    private static String trimTrailingSlash(String value) {
-        return value.replaceAll("/+$", "");
+    private static String validateBaseUrl(String value) {
+        String trimmed = value.replaceAll("/+$", "");
+        URI uri = URI.create(trimmed);
+        String scheme = uri.getScheme();
+        if (scheme == null || (!scheme.equalsIgnoreCase("http") && !scheme.equalsIgnoreCase("https")) || uri.getHost() == null) {
+            throw new IllegalArgumentException("Invalid baseUrl: " + value);
+        }
+        return trimmed;
+    }
+
+    private static String encodePathSegment(String pathParam, Object value) {
+        String raw = String.valueOf(value);
+        if (raw.isEmpty() || ".".equals(raw) || "..".equals(raw)
+            || raw.indexOf('/') >= 0 || raw.indexOf('\\') >= 0
+            || raw.indexOf('\r') >= 0 || raw.indexOf('\n') >= 0 || raw.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException("Invalid path parameter: " + pathParam);
+        }
+        return URLEncoder.encode(raw, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private static String replacePathParam(String requestPath, String param, String encoded) {
+        String[] segments = requestPath.split("/", -1);
+        String placeholder = ":" + param;
+        for (int i = 0; i < segments.length; i++) {
+            if (placeholder.equals(segments[i])) {
+                segments[i] = encoded;
+                break;
+            }
+        }
+        return String.join("/", segments);
     }
 
     private static String encode(Object value) {
@@ -182,6 +211,12 @@ public final class DomScanClient {
         if (value instanceof String stringValue) {
             return quote(stringValue);
         }
+        if (value instanceof Double doubleValue) {
+            return Double.isFinite(doubleValue) ? String.valueOf(doubleValue) : "null";
+        }
+        if (value instanceof Float floatValue) {
+            return Float.isFinite(floatValue) ? String.valueOf(floatValue) : "null";
+        }
         if (value instanceof Number || value instanceof Boolean) {
             return String.valueOf(value);
         }
@@ -203,26 +238,76 @@ public final class DomScanClient {
     }
 
     private static String quote(String value) {
-        return "\""+ value
-            .replace("\\", "\\\\")
-            .replace("\"", "\\\"")
-            .replace("\n", "\\n")
-            .replace("\r", "\\r")
-            .replace("\t", "\\t") + "\"";
+        StringBuilder sb = new StringBuilder(value.length() + 2);
+        sb.append('"');
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            switch (ch) {
+                case '\\' -> sb.append("\\\\");
+                case '"' -> sb.append("\\\"");
+                case '\b' -> sb.append("\\b");
+                case '\f' -> sb.append("\\f");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (ch < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) ch));
+                    } else {
+                        sb.append(ch);
+                    }
+                }
+            }
+        }
+        sb.append('"');
+        return sb.toString();
     }
 
     private static String extractJsonField(String json, String field, String fallback) {
-        String needle = "\"" + field + "\":\"";
-        int start = json.indexOf(needle);
-        if (start < 0) {
+        if (json == null || json.isEmpty()) {
             return fallback;
         }
-        int valueStart = start + needle.length();
-        int valueEnd = json.indexOf('"', valueStart);
-        if (valueEnd < 0) {
+        String key = "\"" + field + "\"";
+        int index = 0;
+        while ((index = json.indexOf(key, index)) >= 0) {
+            int pos = index + key.length();
+            while (pos < json.length() && Character.isWhitespace(json.charAt(pos))) {
+                pos++;
+            }
+            if (pos >= json.length() || json.charAt(pos) != ':') {
+                index = pos;
+                continue;
+            }
+            pos++;
+            while (pos < json.length() && Character.isWhitespace(json.charAt(pos))) {
+                pos++;
+            }
+            if (pos >= json.length() || json.charAt(pos) != '"') {
+                index = pos;
+                continue;
+            }
+            pos++;
+            StringBuilder sb = new StringBuilder();
+            while (pos < json.length()) {
+                char ch = json.charAt(pos++);
+                if (ch == '\\' && pos < json.length()) {
+                    char escaped = json.charAt(pos++);
+                    switch (escaped) {
+                        case '"', '\\', '/' -> sb.append(escaped);
+                        case 'n' -> sb.append('\n');
+                        case 'r' -> sb.append('\r');
+                        case 't' -> sb.append('\t');
+                        default -> sb.append(escaped);
+                    }
+                } else if (ch == '"') {
+                    return sb.toString();
+                } else {
+                    sb.append(ch);
+                }
+            }
             return fallback;
         }
-        return json.substring(valueStart, valueEnd);
+        return fallback;
     }
 
     public static final class Builder {

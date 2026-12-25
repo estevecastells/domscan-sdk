@@ -158,6 +158,13 @@ Package registry publication varies by language. Each language README documents 
 - The public packages currently cover ${endpointCount} public non-session endpoints across availability, DNS, WHOIS, security, pricing, recipes, and intelligence workflows.
 - The committed \`manifest/endpoints.json\` file is the public endpoint source used to render the generated SDK packages in this repository.
 - Run \`node scripts/generate-sdks.mjs\` after updating the manifest. Continuous integration verifies that generated clients stay current.
+
+## Related DomScan repositories
+
+- **[domscan-mcp](https://github.com/estevecastells/domscan-mcp)** — Hosted MCP server wrapper for Claude, Cursor, VS Code, Codex and other AI agents
+- **[domscan-cli](https://github.com/estevecastells/domscan-cli)** — Official command-line client for the DomScan Domain Intelligence API
+- **[whois-parser-next](https://github.com/estevecastells/whois-parser-next)** — Community-maintained Ruby WHOIS parser sponsored by DomScan
+- **[awesome-domain-intelligence](https://github.com/estevecastells/awesome-domain-intelligence)** — Curated list of tools, APIs and datasets for DNS, WHOIS/RDAP, SSL and brand protection
 `;
 }
 
@@ -226,6 +233,7 @@ import (
 \t"bytes"
 \t"context"
 \t"encoding/json"
+\t"errors"
 \t"fmt"
 \t"io"
 \t"net/http"
@@ -284,13 +292,13 @@ func NewClient(config *Config) *Client {
 \tbaseURL := "https://domscan.net"
 \ttimeout := 10 * time.Second
 \theaders := map[string]string{}
-\tapiKey := os.Getenv("DOMSCAN_API_KEY")
+\tapiKey := strings.TrimSpace(os.Getenv("DOMSCAN_API_KEY"))
 \tuserAgent := "domscan-go/${SDK_VERSION}"
 \tvar httpClient *http.Client
 
 \tif config != nil {
 \t\tif config.APIKey != "" {
-\t\t\tapiKey = config.APIKey
+\t\t\tapiKey = strings.TrimSpace(config.APIKey)
 \t\t}
 \t\tif config.BaseURL != "" {
 \t\t\tbaseURL = strings.TrimRight(config.BaseURL, "/")
@@ -299,7 +307,10 @@ func NewClient(config *Config) *Client {
 \t\t\ttimeout = config.Timeout
 \t\t}
 \t\tif config.Headers != nil {
-\t\t\theaders = config.Headers
+\t\t\theaders = make(map[string]string, len(config.Headers))
+\t\t\tfor k, v := range config.Headers {
+\t\t\t\theaders[k] = v
+\t\t\t}
 \t\t}
 \t\tif config.UserAgent != "" {
 \t\t\tuserAgent = config.UserAgent
@@ -308,7 +319,10 @@ func NewClient(config *Config) *Client {
 \t}
 
 \tif httpClient == nil {
-\t\thttpClient = &http.Client{Timeout: timeout}
+\t\thttpClient = &http.Client{
+\t\t\tTimeout:       timeout,
+\t\t\tCheckRedirect: safeCheckRedirect,
+\t\t}
 \t}
 
 \tclient := &Client{
@@ -324,7 +338,57 @@ ${serviceInit}
 \treturn client
 }
 
+func effectivePort(u *url.URL) string {
+\tif port := u.Port(); port != "" {
+\t\treturn port
+\t}
+\tif strings.EqualFold(u.Scheme, "https") {
+\t\treturn "443"
+\t}
+\treturn "80"
+}
+
+func sameOrigin(a, b *url.URL) bool {
+\treturn strings.EqualFold(a.Scheme, b.Scheme) &&
+\t\tstrings.EqualFold(a.Hostname(), b.Hostname()) &&
+\t\teffectivePort(a) == effectivePort(b)
+}
+
+func safeCheckRedirect(req *http.Request, via []*http.Request) error {
+\tif len(via) >= 10 {
+\t\treturn errors.New("stopped after 10 redirects")
+\t}
+\tscheme := strings.ToLower(req.URL.Scheme)
+\tif scheme != "http" && scheme != "https" {
+\t\treturn fmt.Errorf("blocked redirect to unsupported scheme: %s", req.URL.Scheme)
+\t}
+\tif len(via) > 0 && (!sameOrigin(via[0].URL, req.URL) || !sameOrigin(via[len(via)-1].URL, req.URL)) {
+\t\treq.Header.Del("Authorization")
+\t\treq.Header.Del("X-API-Key")
+\t\treq.Header.Del("Proxy-Authorization")
+\t\treq.Header.Del("Cookie")
+\t}
+\treturn nil
+}
+
+func replacePathParam(requestPath, param, encoded string) string {
+\tsegments := strings.Split(requestPath, "/")
+\tplaceholder := ":" + param
+\tfor i, segment := range segments {
+\t\tif segment == placeholder {
+\t\t\tsegments[i] = encoded
+\t\t\tbreak
+\t\t}
+\t}
+\treturn strings.Join(segments, "/")
+}
+
 func (c *Client) request(ctx context.Context, endpoint endpointDefinition, params Params) (any, error) {
+\tparsedBase, err := url.Parse(c.baseURL)
+\tif err != nil || (parsedBase.Scheme != "http" && parsedBase.Scheme != "https") || parsedBase.Host == "" {
+\t\treturn nil, fmt.Errorf("invalid base URL: %s", c.baseURL)
+\t}
+
 \trequestPath := endpoint.Path
 \tconsumedKeys := map[string]bool{}
 
@@ -333,7 +397,11 @@ func (c *Client) request(ctx context.Context, endpoint endpointDefinition, param
 \t\tif !ok || value == nil {
 \t\t\treturn nil, fmt.Errorf("missing required path parameter: %s", pathParam)
 \t\t}
-\t\trequestPath = strings.ReplaceAll(requestPath, ":"+pathParam, url.PathEscape(fmt.Sprint(value)))
+\t\traw := fmt.Sprint(value)
+\t\tif raw == "" || raw == "." || raw == ".." || strings.ContainsAny(raw, "/\\\\\\r\\n\\x00") {
+\t\t\treturn nil, fmt.Errorf("invalid path parameter: %s", pathParam)
+\t\t}
+\t\trequestPath = replacePathParam(requestPath, pathParam, url.PathEscape(raw))
 \t\tconsumedKeys[pathParam] = true
 \t}
 
@@ -429,13 +497,15 @@ func (c *Client) request(ctx context.Context, endpoint endpointDefinition, param
 \t\t\tRequestID: response.Header.Get("X-Request-Id"),
 \t\t}
 \t\tif parsed, ok := payload.(map[string]any); ok {
+\t\t\terrorObj := parsed
 \t\t\tif nested, ok := parsed["error"].(map[string]any); ok {
-\t\t\t\tif code, ok := nested["code"].(string); ok {
-\t\t\t\t\tapiError.Code = code
-\t\t\t\t}
-\t\t\t\tif message, ok := nested["message"].(string); ok {
-\t\t\t\t\tapiError.Message = message
-\t\t\t\t}
+\t\t\t\terrorObj = nested
+\t\t\t}
+\t\t\tif code, ok := errorObj["code"].(string); ok {
+\t\t\t\tapiError.Code = code
+\t\t\t}
+\t\t\tif message, ok := errorObj["message"].(string); ok {
+\t\t\t\tapiError.Message = message
 \t\t\t}
 \t\t}
 \t\treturn nil, apiError
@@ -445,7 +515,10 @@ func (c *Client) request(ctx context.Context, endpoint endpointDefinition, param
 }
 
 func decodePayload(payload []byte, contentType string) any {
-\tif strings.Contains(contentType, "application/json") {
+\tif len(payload) == 0 {
+\t\treturn ""
+\t}
+\tif strings.Contains(strings.ToLower(contentType), "json") {
 \t\tvar decoded any
 \t\tif err := json.Unmarshal(payload, &decoded); err == nil {
 \t\t\treturn decoded
@@ -455,6 +528,10 @@ func decodePayload(payload []byte, contentType string) any {
 }
 
 func serializeQueryValue(value any) string {
+\tif value == nil {
+\t\treturn ""
+\t}
+
 \tswitch typed := value.(type) {
 \tcase string:
 \t\treturn typed
@@ -463,17 +540,21 @@ func serializeQueryValue(value any) string {
 \t\t\treturn "true"
 \t\t}
 \t\treturn "false"
-\tcase fmt.Stringer:
-\t\treturn typed.String()
 \tcase time.Time:
 \t\treturn typed.Format(time.RFC3339)
+\tcase fmt.Stringer:
+\t\treturn typed.String()
 \t}
 
 \trv := reflect.ValueOf(value)
 \tif rv.IsValid() && (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) {
 \t\tparts := make([]string, 0, rv.Len())
 \t\tfor i := 0; i < rv.Len(); i++ {
-\t\t\tparts = append(parts, serializeQueryValue(rv.Index(i).Interface()))
+\t\t\telem := rv.Index(i)
+\t\t\tif !elem.IsValid() || (elem.Kind() == reflect.Interface && elem.IsNil()) {
+\t\t\t\tcontinue
+\t\t\t}
+\t\t\tparts = append(parts, serializeQueryValue(elem.Interface()))
 \t\t}
 \t\treturn strings.Join(parts, ",")
 \t}
@@ -539,27 +620,45 @@ module DomScan
     attr_reader ${serviceReaders}
 
     def initialize(api_key: ENV["DOMSCAN_API_KEY"], base_url: "https://domscan.net", timeout: 10, headers: {}, user_agent: "domscan-ruby/${SDK_VERSION}")
-      @api_key = api_key
-      @base_url = base_url.sub(%r{/+$}, "")
+      normalized_key = api_key.nil? ? nil : api_key.to_s.strip
+      normalized_key = nil if normalized_key && normalized_key.empty?
+      validate_header_component!("Authorization", normalized_key) if normalized_key
+      validate_header_component!("User-Agent", user_agent.to_s)
+
+      validated_headers = {}
+      headers.each do |key, value|
+        validate_header_component!(key.to_s, value.to_s)
+        validated_headers[key.to_s] = value.to_s
+      end
+
+      @api_key = normalized_key
+      @base_url = validate_base_url!(base_url)
       @timeout = timeout
-      @headers = headers
-      @user_agent = user_agent
+      @headers = validated_headers
+      @user_agent = user_agent.to_s
 ${serviceInit}
+    end
+
+    def inspect
+      redacted = @api_key ? "[REDACTED]" : "nil"
+      "#<#{self.class}:0x#{format('%016x', object_id << 1)} @base_url=#{@base_url.inspect} @api_key=#{redacted} @timeout=#{@timeout.inspect}>"
     end
 
     def request(endpoint, params = {})
       endpoint_lookup = lambda do |key|
-        endpoint[key] || endpoint[key.to_sym]
+        endpoint.key?(key) ? endpoint[key] : endpoint[key.to_sym]
       end
 
       request_path = endpoint_lookup.call("path")
       consumed_keys = []
 
       endpoint_lookup.call("pathParams").each do |path_param|
-        value = params[path_param] || params[path_param.to_sym]
-        raise ArgumentError, "Missing required path parameter: #{path_param}" if value.nil?
+        has_key = params.key?(path_param) || params.key?(path_param.to_sym)
+        value = params.key?(path_param) ? params[path_param] : params[path_param.to_sym]
+        raise ArgumentError, "Missing required path parameter: #{path_param}" if !has_key || value.nil?
 
-        request_path = request_path.gsub(":#{path_param}", URI.encode_www_form_component(value.to_s))
+        encoded = encode_path_param!(path_param, value)
+        request_path = request_path.sub(%r{:#{Regexp.escape(path_param)}(?=/|\\z)}) { encoded }
         consumed_keys << path_param
         consumed_keys << path_param.to_sym
       end
@@ -599,8 +698,10 @@ ${serviceInit}
       request["Accept"] = "application/json"
       request["User-Agent"] = @user_agent
       request["X-DomScan-SDK"] = @user_agent
-      request["Authorization"] = "Bearer #{@api_key}" if @api_key
-      request["X-API-Key"] = @api_key if @api_key
+      if @api_key && !@api_key.empty?
+        request["Authorization"] = "Bearer #{@api_key}"
+        request["X-API-Key"] = @api_key
+      end
       @headers.each { |key, value| request[key] = value }
 
       if endpoint_lookup.call("hasBody")
@@ -616,7 +717,11 @@ ${serviceInit}
       payload = decode_payload(response.body.to_s, response["content-type"].to_s)
       return payload if response.code.to_i < 400
 
-      error_payload = payload.is_a?(Hash) && payload["error"].is_a?(Hash) ? payload["error"] : {}
+      error_payload = if payload.is_a?(Hash)
+        payload["error"].is_a?(Hash) ? payload["error"] : payload
+      else
+        {}
+      end
       raise APIError.new(
         error_payload["message"] || "DomScan request failed with status #{response.code}",
         status: response.code.to_i,
@@ -628,8 +733,38 @@ ${serviceInit}
 
     private
 
+    def validate_base_url!(base_url)
+      raw = base_url.to_s
+      raise ArgumentError, "Invalid base_url: #{base_url.inspect}" if raw.match?(/[\\r\\n\\0]/)
+
+      uri = URI.parse(raw)
+      unless %w[http https].include?(uri.scheme) && uri.hostname && !uri.hostname.empty?
+        raise ArgumentError, "Invalid base_url: #{base_url.inspect}. Only http and https URLs are supported."
+      end
+
+      raw.sub(%r{/+$}, "")
+    rescue URI::InvalidURIError
+      raise ArgumentError, "Invalid base_url: #{base_url.inspect}"
+    end
+
+    def validate_header_component!(name, value)
+      if name.match?(/[\\r\\n\\0]/) || value.match?(/[\\r\\n\\0]/)
+        raise ArgumentError, "Invalid control character in header: #{name}"
+      end
+    end
+
+    def encode_path_param!(path_param, value)
+      raw = value.to_s
+      if raw.empty? || raw == "." || raw == ".." || raw.match?(%r{[/\\\\\\r\\n\\0]})
+        raise ArgumentError, "Invalid path parameter: #{path_param}"
+      end
+
+      URI.encode_www_form_component(raw).gsub("+", "%20")
+    end
+
     def decode_payload(body, content_type)
-      return body unless content_type.include?("application/json")
+      return "" if body.empty?
+      return body unless content_type.downcase.include?("json")
 
       JSON.parse(body)
     rescue JSON::ParserError
@@ -692,6 +827,7 @@ declare(strict_types=1);
 
 namespace DomScan;
 
+use InvalidArgumentException;
 use RuntimeException;
 
 final class ApiException extends RuntimeException
@@ -730,12 +866,35 @@ ${serviceProperties}
         array $headers = [],
         string $userAgent = 'domscan-php/${SDK_VERSION}'
     ) {
-        $this->apiKey = $apiKey ?? (getenv('DOMSCAN_API_KEY') ?: '');
-        $this->baseUrl = rtrim($baseUrl, '/');
+        $resolvedApiKey = trim($apiKey ?? (getenv('DOMSCAN_API_KEY') ?: ''));
+        if ($resolvedApiKey !== '') {
+            $this->validateHeaderComponent('Authorization', $resolvedApiKey);
+        }
+        $this->validateHeaderComponent('User-Agent', $userAgent);
+        $validatedHeaders = [];
+        foreach ($headers as $key => $value) {
+            $name = (string) $key;
+            $val = (string) $value;
+            $this->validateHeaderComponent($name, $val);
+            $validatedHeaders[$name] = $val;
+        }
+
+        $this->apiKey = $resolvedApiKey;
+        $this->baseUrl = $this->validateBaseUrl($baseUrl);
         $this->timeout = $timeout;
         $this->userAgent = $userAgent;
-        $this->defaultHeaders = $headers;
+        $this->defaultHeaders = $validatedHeaders;
 ${serviceInit}
+    }
+
+    public function __debugInfo(): array
+    {
+        return [
+            'apiKey' => $this->apiKey !== '' ? '[REDACTED]' : '',
+            'baseUrl' => $this->baseUrl,
+            'timeout' => $this->timeout,
+            'userAgent' => $this->userAgent,
+        ];
     }
 
 ${serviceAccessors}
@@ -750,7 +909,13 @@ ${serviceAccessors}
                 throw new RuntimeException("Missing required path parameter: {$pathParam}");
             }
 
-            $requestPath = str_replace(':' . $pathParam, rawurlencode((string) $params[$pathParam]), $requestPath);
+            $encoded = $this->encodePathParam($pathParam, $params[$pathParam]);
+            $requestPath = preg_replace_callback(
+                '/:' . preg_quote($pathParam, '/') . '(?=\\/|$)/',
+                static fn (): string => $encoded,
+                $requestPath,
+                1
+            ) ?? $requestPath;
             $consumedKeys[$pathParam] = true;
         }
 
@@ -810,6 +975,7 @@ ${serviceAccessors}
             CURLOPT_CONNECTTIMEOUT => $this->timeout,
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_HEADER => true,
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
         ]);
 
         if ($body !== null) {
@@ -833,21 +999,25 @@ ${serviceAccessors}
             curl_close($handle);
         }
 
-        $payload = $this->decodePayload($bodyText);
+        $headerBlocks = preg_split("/\\r\\n\\r\\n/", trim($headerText)) ?: [$headerText];
+        $finalHeaderBlock = end($headerBlocks);
+        $contentType = '';
+        $requestId = null;
+        foreach (explode("\\r\\n", is_string($finalHeaderBlock) ? $finalHeaderBlock : '') as $headerLine) {
+            if (stripos($headerLine, 'content-type:') === 0) {
+                $contentType = trim(substr($headerLine, 13));
+            } elseif (stripos($headerLine, 'x-request-id:') === 0) {
+                $requestId = trim(substr($headerLine, 13));
+            }
+        }
+
+        $payload = $this->decodePayload($bodyText, $contentType);
         if ($status < 400) {
             return $payload;
         }
 
-        $requestId = null;
-        foreach (explode("\\r\\n", $headerText) as $headerLine) {
-            if (stripos($headerLine, 'x-request-id:') === 0) {
-                $requestId = trim(substr($headerLine, 13));
-                break;
-            }
-        }
-
-        $errorPayload = is_array($payload) && isset($payload['error']) && is_array($payload['error'])
-            ? $payload['error']
+        $errorPayload = is_array($payload)
+            ? (isset($payload['error']) && is_array($payload['error']) ? $payload['error'] : $payload)
             : [];
 
         throw new ApiException(
@@ -859,10 +1029,44 @@ ${serviceAccessors}
         );
     }
 
-    private function decodePayload(string $body): mixed
+    private function validateBaseUrl(string $baseUrl): string
+    {
+        if (preg_match('/[\\r\\n\\0]/', $baseUrl) === 1) {
+            throw new InvalidArgumentException("Invalid baseUrl: {$baseUrl}");
+        }
+        $parsed = parse_url($baseUrl);
+        $scheme = strtolower((string) ($parsed['scheme'] ?? ''));
+        $host = (string) ($parsed['host'] ?? '');
+        if (!in_array($scheme, ['http', 'https'], true) || $host === '') {
+            throw new InvalidArgumentException("Invalid baseUrl: {$baseUrl}. Only http and https URLs are supported.");
+        }
+        return rtrim($baseUrl, '/');
+    }
+
+    private function validateHeaderComponent(string $name, string $value): void
+    {
+        if (preg_match('/[\\r\\n\\0]/', $name) === 1 || preg_match('/[\\r\\n\\0]/', $value) === 1) {
+            throw new InvalidArgumentException("Invalid control character in header: {$name}");
+        }
+    }
+
+    private function encodePathParam(string $pathParam, mixed $value): string
+    {
+        $raw = (string) $value;
+        if ($raw === '' || $raw === '.' || $raw === '..' || preg_match('/[\\/\\\\\\r\\n\\0]/', $raw) === 1) {
+            throw new InvalidArgumentException("Invalid path parameter: {$pathParam}");
+        }
+        return rawurlencode($raw);
+    }
+
+    private function decodePayload(string $body, string $contentType = 'application/json'): mixed
     {
         if ($body === '') {
             return '';
+        }
+
+        if ($contentType !== '' && stripos($contentType, 'json') === false) {
+            return $body;
         }
 
         try {
@@ -875,7 +1079,11 @@ ${serviceAccessors}
     private function serializeQueryValue(mixed $value): string
     {
         if (is_array($value)) {
-            return implode(',', array_map(fn ($item) => $this->serializeQueryValue($item), $value));
+            if (!array_is_list($value)) {
+                return json_encode($value, JSON_THROW_ON_ERROR);
+            }
+            $filtered = array_filter($value, static fn ($item): bool => $item !== null);
+            return implode(',', array_map(fn ($item) => $this->serializeQueryValue($item), $filtered));
         }
 
         if (is_bool($value)) {
@@ -968,8 +1176,9 @@ ${serviceFields}
     }
 
     private DomScanClient(Builder builder) {
-        this.apiKey = builder.apiKey != null ? builder.apiKey : System.getenv("DOMSCAN_API_KEY");
-        this.baseUrl = trimTrailingSlash(builder.baseUrl != null ? builder.baseUrl : "https://domscan.net");
+        String resolvedKey = builder.apiKey != null ? builder.apiKey : System.getenv("DOMSCAN_API_KEY");
+        this.apiKey = resolvedKey != null && !resolvedKey.isBlank() ? resolvedKey.trim() : null;
+        this.baseUrl = validateBaseUrl(builder.baseUrl != null ? builder.baseUrl : "https://domscan.net");
         this.timeout = builder.timeout != null ? builder.timeout : Duration.ofSeconds(10);
         this.userAgent = builder.userAgent != null ? builder.userAgent : "domscan-java/${SDK_VERSION}";
         this.httpClient = builder.httpClient != null ? builder.httpClient : HttpClient.newBuilder().connectTimeout(this.timeout).build();
@@ -987,7 +1196,7 @@ ${serviceInit}
             if (value == null) {
                 throw new IllegalArgumentException("Missing required path parameter: " + pathParam);
             }
-            requestPath = requestPath.replace(":" + pathParam, encode(value));
+            requestPath = replacePathParam(requestPath, pathParam, encodePathSegment(pathParam, value));
             consumedKeys.put(pathParam, true);
         }
 
@@ -1032,7 +1241,7 @@ ${serviceInit}
         }
 
         for (Map.Entry<String, String> header : defaultHeaders.entrySet()) {
-            requestBuilder.header(header.getKey(), header.getValue());
+            requestBuilder.setHeader(header.getKey(), header.getValue());
         }
 
         if (endpoint.hasBody) {
@@ -1042,7 +1251,7 @@ ${serviceInit}
                     bodyPayload.put(entry.getKey(), entry.getValue());
                 }
             }
-            requestBuilder.header("Content-Type", "application/json");
+            requestBuilder.setHeader("Content-Type", "application/json");
             requestBuilder.method(endpoint.method, HttpRequest.BodyPublishers.ofString(toJson(bodyPayload)));
         } else {
             requestBuilder.method(endpoint.method, HttpRequest.BodyPublishers.noBody());
@@ -1063,8 +1272,36 @@ ${serviceInit}
         );
     }
 
-    private static String trimTrailingSlash(String value) {
-        return value.replaceAll("/+$", "");
+    private static String validateBaseUrl(String value) {
+        String trimmed = value.replaceAll("/+$", "");
+        URI uri = URI.create(trimmed);
+        String scheme = uri.getScheme();
+        if (scheme == null || (!scheme.equalsIgnoreCase("http") && !scheme.equalsIgnoreCase("https")) || uri.getHost() == null) {
+            throw new IllegalArgumentException("Invalid baseUrl: " + value);
+        }
+        return trimmed;
+    }
+
+    private static String encodePathSegment(String pathParam, Object value) {
+        String raw = String.valueOf(value);
+        if (raw.isEmpty() || ".".equals(raw) || "..".equals(raw)
+            || raw.indexOf('/') >= 0 || raw.indexOf('\\\\') >= 0
+            || raw.indexOf('\\r') >= 0 || raw.indexOf('\\n') >= 0 || raw.indexOf('\\0') >= 0) {
+            throw new IllegalArgumentException("Invalid path parameter: " + pathParam);
+        }
+        return URLEncoder.encode(raw, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private static String replacePathParam(String requestPath, String param, String encoded) {
+        String[] segments = requestPath.split("/", -1);
+        String placeholder = ":" + param;
+        for (int i = 0; i < segments.length; i++) {
+            if (placeholder.equals(segments[i])) {
+                segments[i] = encoded;
+                break;
+            }
+        }
+        return String.join("/", segments);
     }
 
     private static String encode(Object value) {
@@ -1100,6 +1337,12 @@ ${serviceInit}
         if (value instanceof String stringValue) {
             return quote(stringValue);
         }
+        if (value instanceof Double doubleValue) {
+            return Double.isFinite(doubleValue) ? String.valueOf(doubleValue) : "null";
+        }
+        if (value instanceof Float floatValue) {
+            return Float.isFinite(floatValue) ? String.valueOf(floatValue) : "null";
+        }
         if (value instanceof Number || value instanceof Boolean) {
             return String.valueOf(value);
         }
@@ -1121,26 +1364,76 @@ ${serviceInit}
     }
 
     private static String quote(String value) {
-        return "\\""+ value
-            .replace("\\\\", "\\\\\\\\")
-            .replace("\\"", "\\\\\\"")
-            .replace("\\n", "\\\\n")
-            .replace("\\r", "\\\\r")
-            .replace("\\t", "\\\\t") + "\\"";
+        StringBuilder sb = new StringBuilder(value.length() + 2);
+        sb.append('"');
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            switch (ch) {
+                case '\\\\' -> sb.append("\\\\\\\\");
+                case '"' -> sb.append("\\\\\\"");
+                case '\\b' -> sb.append("\\\\b");
+                case '\\f' -> sb.append("\\\\f");
+                case '\\n' -> sb.append("\\\\n");
+                case '\\r' -> sb.append("\\\\r");
+                case '\\t' -> sb.append("\\\\t");
+                default -> {
+                    if (ch < 0x20) {
+                        sb.append(String.format("\\\\u%04x", (int) ch));
+                    } else {
+                        sb.append(ch);
+                    }
+                }
+            }
+        }
+        sb.append('"');
+        return sb.toString();
     }
 
     private static String extractJsonField(String json, String field, String fallback) {
-        String needle = "\\"" + field + "\\":\\"";
-        int start = json.indexOf(needle);
-        if (start < 0) {
+        if (json == null || json.isEmpty()) {
             return fallback;
         }
-        int valueStart = start + needle.length();
-        int valueEnd = json.indexOf('"', valueStart);
-        if (valueEnd < 0) {
+        String key = "\\"" + field + "\\"";
+        int index = 0;
+        while ((index = json.indexOf(key, index)) >= 0) {
+            int pos = index + key.length();
+            while (pos < json.length() && Character.isWhitespace(json.charAt(pos))) {
+                pos++;
+            }
+            if (pos >= json.length() || json.charAt(pos) != ':') {
+                index = pos;
+                continue;
+            }
+            pos++;
+            while (pos < json.length() && Character.isWhitespace(json.charAt(pos))) {
+                pos++;
+            }
+            if (pos >= json.length() || json.charAt(pos) != '"') {
+                index = pos;
+                continue;
+            }
+            pos++;
+            StringBuilder sb = new StringBuilder();
+            while (pos < json.length()) {
+                char ch = json.charAt(pos++);
+                if (ch == '\\\\' && pos < json.length()) {
+                    char escaped = json.charAt(pos++);
+                    switch (escaped) {
+                        case '"', '\\\\', '/' -> sb.append(escaped);
+                        case 'n' -> sb.append('\\n');
+                        case 'r' -> sb.append('\\r');
+                        case 't' -> sb.append('\\t');
+                        default -> sb.append(escaped);
+                    }
+                } else if (ch == '"') {
+                    return sb.toString();
+                } else {
+                    sb.append(ch);
+                }
+            }
             return fallback;
         }
-        return json.substring(valueStart, valueEnd);
+        return fallback;
     }
 
     public static final class Builder {
@@ -1294,6 +1587,7 @@ public sealed class DomScanClient : IDisposable
     private readonly string _userAgent;
     private readonly Dictionary<string, string> _headers;
     private readonly HttpClient _httpClient;
+    private readonly bool _ownsHttpClient;
 
 ${serviceProps}
 
@@ -1306,12 +1600,14 @@ ${serviceProps}
         string userAgent = "domscan-csharp/${SDK_VERSION}"
     )
     {
-        _apiKey = string.IsNullOrWhiteSpace(apiKey)
+        var resolvedKey = string.IsNullOrWhiteSpace(apiKey)
             ? Environment.GetEnvironmentVariable("DOMSCAN_API_KEY")
             : apiKey;
-        _baseUrl = baseUrl.TrimEnd('/');
+        _apiKey = string.IsNullOrWhiteSpace(resolvedKey) ? null : resolvedKey.Trim();
+        _baseUrl = ValidateBaseUrl(baseUrl);
         _userAgent = userAgent;
         _headers = headers != null ? new Dictionary<string, string>(headers) : new Dictionary<string, string>();
+        _ownsHttpClient = httpClient is null;
         _httpClient = httpClient ?? new HttpClient { Timeout = timeout ?? TimeSpan.FromSeconds(10) };
 ${serviceInit}
     }
@@ -1334,7 +1630,7 @@ ${serviceInit}
                 throw new ArgumentException($"Missing required path parameter: {pathParam}", nameof(parameters));
             }
 
-            requestPath = requestPath.Replace($":{pathParam}", Uri.EscapeDataString(rawValue.ToString() ?? string.Empty));
+            requestPath = ReplacePathParam(requestPath, pathParam, EncodePathSegment(pathParam, rawValue));
             source.Remove(pathParam);
         }
 
@@ -1364,6 +1660,7 @@ ${serviceInit}
 
         foreach (var header in _headers)
         {
+            request.Headers.Remove(header.Key);
             request.Headers.TryAddWithoutValidation(header.Key, header.Value);
         }
 
@@ -1377,12 +1674,24 @@ ${serviceInit}
 
         using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var mediaType = response.Content.Headers.ContentType?.MediaType ?? string.Empty;
         JsonNode? payload;
-        try
+        if (string.IsNullOrEmpty(body))
         {
-            payload = JsonNode.Parse(body);
+            payload = JsonValue.Create(string.Empty);
         }
-        catch (JsonException)
+        else if (mediaType.Contains("json", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                payload = JsonNode.Parse(body);
+            }
+            catch (JsonException)
+            {
+                payload = JsonValue.Create(body);
+            }
+        }
+        else
         {
             payload = JsonValue.Create(body);
         }
@@ -1392,14 +1701,69 @@ ${serviceInit}
             return payload;
         }
 
-        var errorObject = payload?["error"];
+        JsonObject? errorObject = null;
+        if (payload is JsonObject payloadObject)
+        {
+            errorObject = payloadObject["error"] as JsonObject ?? payloadObject;
+        }
+
+        string? errorMessage = null;
+        if (errorObject?["message"] is JsonValue msgValue && msgValue.TryGetValue<string>(out var parsedMessage))
+        {
+            errorMessage = parsedMessage;
+        }
+
+        string? errorCode = null;
+        if (errorObject?["code"] is JsonValue codeValue && codeValue.TryGetValue<string>(out var parsedCode))
+        {
+            errorCode = parsedCode;
+        }
+
         throw new DomScanApiException(
-            errorObject?["message"]?.GetValue<string?>() ?? $"DomScan request failed with status {(int)response.StatusCode}",
+            errorMessage ?? $"DomScan request failed with status {(int)response.StatusCode}",
             (int)response.StatusCode,
-            errorObject?["code"]?.GetValue<string?>(),
+            errorCode,
             payload,
             response.Headers.TryGetValues("x-request-id", out var values) ? values.FirstOrDefault() : null
         );
+    }
+
+    private static string ValidateBaseUrl(string baseUrl)
+    {
+        var trimmed = baseUrl.TrimEnd('/');
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var parsed)
+            || (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps)
+            || string.IsNullOrEmpty(parsed.Host))
+        {
+            throw new ArgumentException($"Invalid baseUrl: {baseUrl}", nameof(baseUrl));
+        }
+        return trimmed;
+    }
+
+    private static string EncodePathSegment(string pathParam, object rawValue)
+    {
+        var raw = rawValue.ToString() ?? string.Empty;
+        if (raw.Length == 0 || raw == "." || raw == ".."
+            || raw.IndexOfAny(new[] { '/', '\\\\', '\\r', '\\n', '\\0' }) >= 0)
+        {
+            throw new ArgumentException($"Invalid path parameter: {pathParam}", pathParam);
+        }
+        return Uri.EscapeDataString(raw);
+    }
+
+    private static string ReplacePathParam(string requestPath, string param, string encoded)
+    {
+        var segments = requestPath.Split('/');
+        var placeholder = $":{param}";
+        for (var i = 0; i < segments.Length; i++)
+        {
+            if (segments[i] == placeholder)
+            {
+                segments[i] = encoded;
+                break;
+            }
+        }
+        return string.Join("/", segments);
     }
 
     private static string SerializeQueryValue(object? value)
@@ -1419,7 +1783,10 @@ ${serviceInit}
 
     public void Dispose()
     {
-        _httpClient.Dispose();
+        if (_ownsHttpClient)
+        {
+            _httpClient.Dispose();
+        }
     }
 }
 
@@ -1453,9 +1820,7 @@ ${methodLines}
   const serviceProps = namespaces.map(([namespace]) => `    val ${namespace}: ${namespaceClassNames[namespace]}Service = ${namespaceClassNames[namespace]}Service(this)`).join('\n');
   const kotlinQueryJoinLine = '                        "${encode(key)}=${encode(serializeQueryValue(value))}"';
   const kotlinStatusMessageLine = '            extractJsonField(response.body(), "message") ?: "DomScan request failed with status ${response.statusCode()}",';
-  const kotlinJsonStringLine = '        is String -> "\\"${value.replace("\\\\", "\\\\\\\\").replace("\\\"", "\\\\\\\"")}\\""';
-  const kotlinJsonMapEntryLine = '            "\\"${key.toString()}\\":${toJson(item)}"';
-  const kotlinJsonElseLine = '        else -> "\\"${value.toString()}\\""';
+  const kotlinJsonMapEntryLine = '            "${quote(key.toString())}:${toJson(item)}"';
 
   return `package net.domscan
 
@@ -1490,10 +1855,10 @@ class DomScanClient(
     private val timeout: Duration = Duration.ofSeconds(10),
     private val headers: Map<String, String> = emptyMap(),
     private val userAgent: String = "domscan-kotlin/${SDK_VERSION}",
-    private val httpClient: HttpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()
+    private val httpClient: HttpClient = HttpClient.newBuilder().connectTimeout(timeout).build()
 ) {
-    private val apiKey: String? = apiKey?.takeUnless { it.isBlank() }
-    private val baseUrl: String = baseUrl.trimEnd('/')
+    private val apiKey: String? = apiKey?.trim()?.takeUnless { it.isBlank() }
+    private val baseUrl: String = validateBaseUrl(baseUrl)
 
 ${serviceProps}
 
@@ -1504,7 +1869,7 @@ ${serviceProps}
         endpoint.pathParams.forEach { pathParam ->
             val value = remaining.remove(pathParam)
                 ?: throw IllegalArgumentException("Missing required path parameter: $pathParam")
-            requestPath = requestPath.replace(":$pathParam", encode(value.toString()))
+            requestPath = replacePathParam(requestPath, pathParam, encodePathSegment(pathParam, value.toString()))
         }
 
         val queryPayload = if (endpoint.hasBody) {
@@ -1538,11 +1903,11 @@ ${kotlinQueryJoinLine}
             requestBuilder.header("X-API-Key", apiKey)
         }
 
-        headers.forEach { (key, value) -> requestBuilder.header(key, value) }
+        headers.forEach { (key, value) -> requestBuilder.setHeader(key, value) }
 
         if (endpoint.hasBody) {
             val bodyPayload = remaining.filterKeys { !endpoint.queryParams.contains(it) && remaining[it] != null }
-            requestBuilder.header("Content-Type", "application/json")
+            requestBuilder.setHeader("Content-Type", "application/json")
             requestBuilder.method(endpoint.method, HttpRequest.BodyPublishers.ofString(toJson(bodyPayload)))
         } else {
             requestBuilder.method(endpoint.method, HttpRequest.BodyPublishers.noBody())
@@ -1562,6 +1927,37 @@ ${kotlinStatusMessageLine}
         )
     }
 
+    private fun validateBaseUrl(value: String): String {
+        val trimmed = value.trimEnd('/')
+        val uri = URI.create(trimmed)
+        val scheme = uri.scheme?.lowercase()
+        if ((scheme != "http" && scheme != "https") || uri.host.isNullOrBlank()) {
+            throw IllegalArgumentException("Invalid baseUrl: $value")
+        }
+        return trimmed
+    }
+
+    private fun encodePathSegment(pathParam: String, raw: String): String {
+        if (raw.isEmpty() || raw == "." || raw == ".."
+            || raw.any { it == '/' || it == '\\\\' || it == '\\r' || it == '\\n' || it == '\\u0000' }
+        ) {
+            throw IllegalArgumentException("Invalid path parameter: $pathParam")
+        }
+        return URLEncoder.encode(raw, StandardCharsets.UTF_8).replace("+", "%20")
+    }
+
+    private fun replacePathParam(requestPath: String, param: String, encoded: String): String {
+        val segments = requestPath.split("/").toMutableList()
+        val placeholder = ":$param"
+        for (i in segments.indices) {
+            if (segments[i] == placeholder) {
+                segments[i] = encoded
+                break
+            }
+        }
+        return segments.joinToString("/")
+    }
+
     private fun encode(value: String): String = URLEncoder.encode(value, StandardCharsets.UTF_8)
 
     private fun serializeQueryValue(value: Any?): String = when (value) {
@@ -1574,26 +1970,78 @@ ${kotlinStatusMessageLine}
         else -> value.toString()
     }
 
+    private fun quote(value: String): String = buildString(value.length + 2) {
+        append('"')
+        for (ch in value) {
+            when (ch) {
+                '\\\\' -> append("\\\\\\\\")
+                '"' -> append("\\\\\\"")
+                '\\b' -> append("\\\\b")
+                '\\u000C' -> append("\\\\f")
+                '\\n' -> append("\\\\n")
+                '\\r' -> append("\\\\r")
+                '\\t' -> append("\\\\t")
+                else -> if (ch.code < 0x20) {
+                    append(String.format("\\\\u%04x", ch.code))
+                } else {
+                    append(ch)
+                }
+            }
+        }
+        append('"')
+    }
+
     private fun toJson(value: Any?): String = when (value) {
         null -> "null"
-${kotlinJsonStringLine}
+        is String -> quote(value)
+        is Double -> if (value.isFinite()) value.toString() else "null"
+        is Float -> if (value.isFinite()) value.toString() else "null"
         is Number, is Boolean -> value.toString()
         is Map<*, *> -> value.entries.joinToString(prefix = "{", postfix = "}") { (key, item) ->
 ${kotlinJsonMapEntryLine}
         }
         is Iterable<*> -> value.joinToString(prefix = "[", postfix = "]") { item -> toJson(item) }
-${kotlinJsonElseLine}
+        else -> quote(value.toString())
     }
 
     private fun extractJsonField(json: String, field: String): String? {
-        val marker = "\\"$field\\":\\""
-        val start = json.indexOf(marker)
-        if (start < 0) {
+        val key = "\\"$field\\""
+        var index = 0
+        while (true) {
+            index = json.indexOf(key, index)
+            if (index < 0) return null
+            var pos = index + key.length
+            while (pos < json.length && json[pos].isWhitespace()) pos++
+            if (pos >= json.length || json[pos] != ':') {
+                index = pos
+                continue
+            }
+            pos++
+            while (pos < json.length && json[pos].isWhitespace()) pos++
+            if (pos >= json.length || json[pos] != '"') {
+                index = pos
+                continue
+            }
+            pos++
+            val sb = StringBuilder()
+            while (pos < json.length) {
+                val ch = json[pos++]
+                if (ch == '\\\\' && pos < json.length) {
+                    when (val escaped = json[pos++]) {
+                        '"', '\\\\', '/' -> sb.append(escaped)
+                        'n' -> sb.append('\\n')
+                        'r' -> sb.append('\\r')
+                        't' -> sb.append('\\t')
+                        else -> sb.append(escaped)
+                    }
+                } else if (ch == '"') {
+                    return sb.toString()
+                } else {
+                    sb.append(ch)
+                }
+            }
             return null
         }
-        val valueStart = start + marker.length
-        val valueEnd = json.indexOf('"', valueStart)
-        return if (valueEnd < 0) null else json.substring(valueStart, valueEnd)
     }
 }
 
@@ -1650,6 +2098,10 @@ public struct DomScanAPIError: Error {
 }
 
 public final class DomScanClient {
+    private static let pathSegmentAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+
     private let apiKey: String?
     private let baseURL: String
     private let timeout: TimeInterval
@@ -1665,7 +2117,8 @@ ${serviceProps}
         headers: [String: String] = [:],
         userAgent: String = "domscan-swift/${SDK_VERSION}"
     ) {
-        self.apiKey = apiKey
+        let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.apiKey = (trimmedKey?.isEmpty == false) ? trimmedKey : nil
         self.baseURL = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         self.timeout = timeout
         self.headers = headers
@@ -1673,6 +2126,20 @@ ${serviceProps}
     }
 
     func request(endpoint: EndpointDefinition, params: [String: Any?]) async throws -> Any {
+        guard let parsedBase = URL(string: baseURL),
+              let scheme = parsedBase.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = parsedBase.host,
+              !host.isEmpty else {
+            throw DomScanAPIError(
+                status: 0,
+                code: "SDK_INVALID_URL",
+                message: "Invalid baseURL: \\(baseURL)",
+                details: baseURL,
+                requestId: nil
+            )
+        }
+
         var requestPath = endpoint.path
         var remaining = params
 
@@ -1680,10 +2147,20 @@ ${serviceProps}
             guard let rawValue = remaining.removeValue(forKey: pathParam) ?? nil else {
                 throw NSError(domain: "DomScan", code: 0, userInfo: [NSLocalizedDescriptionKey: "Missing required path parameter: \\(pathParam)"])
             }
-            requestPath = requestPath.replacingOccurrences(of: ":\\(pathParam)", with: String(describing: rawValue).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "")
+            let encoded = try encodePathSegment(pathParam: pathParam, value: rawValue)
+            requestPath = replacePathParam(requestPath, param: pathParam, encoded: encoded)
         }
 
-        var components = URLComponents(string: baseURL + requestPath)!
+        guard var components = URLComponents(string: baseURL + requestPath) else {
+            throw DomScanAPIError(
+                status: 0,
+                code: "SDK_INVALID_URL",
+                message: "Invalid request URL",
+                details: baseURL + requestPath,
+                requestId: nil
+            )
+        }
+
         let queryPayload: [String: Any?]
         if endpoint.hasBody {
             queryPayload = remaining.filter { endpoint.queryParams.contains($0.key) && $0.value != nil }
@@ -1698,7 +2175,17 @@ ${serviceProps}
             }
         }
 
-        var request = URLRequest(url: components.url!)
+        guard let url = components.url else {
+            throw DomScanAPIError(
+                status: 0,
+                code: "SDK_INVALID_URL",
+                message: "Failed to construct request URL",
+                details: baseURL + requestPath,
+                requestId: nil
+            )
+        }
+
+        var request = URLRequest(url: url)
         request.httpMethod = endpoint.method
         request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -1713,21 +2200,31 @@ ${serviceProps}
         }
 
         if endpoint.hasBody {
-            let bodyPayload = remaining.filter { !endpoint.queryParams.contains($0.key) && $0.value != nil }
-                .mapValues { $0! }
+            let bodyPayload = remaining
+                .filter { !endpoint.queryParams.contains($0.key) }
+                .compactMapValues { $0 }
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: bodyPayload, options: [])
         }
 
         let (data, response) = try await URLSession.shared.data(for: request)
-        let httpResponse = response as! HTTPURLResponse
-        let payload = decodePayload(data)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw DomScanAPIError(
+                status: 0,
+                code: "SDK_INVALID_RESPONSE",
+                message: "Expected HTTP response from DomScan API",
+                details: "",
+                requestId: nil
+            )
+        }
+        let contentType = httpResponse.value(forHTTPHeaderField: "content-type") ?? ""
+        let payload = decodePayload(data, contentType: contentType)
         if httpResponse.statusCode < 400 {
             return payload
         }
 
         let errorObject = payload as? [String: Any]
-        let nested = errorObject?["error"] as? [String: Any]
+        let nested = (errorObject?["error"] as? [String: Any]) ?? errorObject
         throw DomScanAPIError(
             status: httpResponse.statusCode,
             code: nested?["code"] as? String,
@@ -1737,8 +2234,45 @@ ${serviceProps}
         )
     }
 
-    private func decodePayload(_ data: Data) -> Any {
-        (try? JSONSerialization.jsonObject(with: data, options: [])) ?? String(data: data, encoding: .utf8) ?? ""
+    private func encodePathSegment(pathParam: String, value: Any) throws -> String {
+        let raw = String(describing: value)
+        if raw.isEmpty || raw == "." || raw == ".."
+            || raw.contains("/") || raw.contains("\\\\")
+            || raw.contains("\\r") || raw.contains("\\n") || raw.contains("\\0") {
+            throw NSError(
+                domain: "DomScan",
+                code: 0,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid path parameter: \\(pathParam)"]
+            )
+        }
+        guard let encoded = raw.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowed) else {
+            throw NSError(
+                domain: "DomScan",
+                code: 0,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid path parameter: \\(pathParam)"]
+            )
+        }
+        return encoded
+    }
+
+    private func replacePathParam(_ requestPath: String, param: String, encoded: String) -> String {
+        var segments = requestPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        let placeholder = ":\\(param)"
+        if let index = segments.firstIndex(of: placeholder) {
+            segments[index] = encoded
+        }
+        return segments.joined(separator: "/")
+    }
+
+    private func decodePayload(_ data: Data, contentType: String) -> Any {
+        if data.isEmpty {
+            return ""
+        }
+        if contentType.lowercased().contains("json"),
+           let json = try? JSONSerialization.jsonObject(with: data, options: []) {
+            return json
+        }
+        return String(data: data, encoding: .utf8) ?? ""
     }
 
     private func serializeQueryValue(_ value: Any) -> String {
@@ -1842,18 +2376,76 @@ pub struct DomScanClient {
 
 impl DomScanClient {
     pub fn new(api_key: Option<String>) -> Self {
-        let resolved_api_key = api_key.or_else(|| env::var("DOMSCAN_API_KEY").ok());
+        Self::with_base_url(api_key, "https://domscan.net")
+            .expect("default DomScan base URL must be valid")
+    }
+
+    pub fn with_base_url(
+        api_key: Option<String>,
+        base_url: impl Into<String>,
+    ) -> Result<Self, DomScanError> {
+        let raw_base = base_url.into();
+        let trimmed_base = raw_base.trim_end_matches('/').to_string();
+        let parsed = reqwest::Url::parse(&trimmed_base).map_err(|_| DomScanError {
+            status: 0,
+            code: Some("SDK_INVALID_URL".to_string()),
+            message: format!("Invalid base_url: {}", raw_base),
+            details: None,
+            request_id: None,
+        })?;
+        if (parsed.scheme() != "http" && parsed.scheme() != "https") || parsed.host_str().is_none()
+        {
+            return Err(DomScanError {
+                status: 0,
+                code: Some("SDK_INVALID_URL".to_string()),
+                message: format!("Invalid base_url scheme or host: {}", raw_base),
+                details: None,
+                request_id: None,
+            });
+        }
+
+        let resolved_api_key = api_key
+            .or_else(|| env::var("DOMSCAN_API_KEY").ok())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("stopped after 10 redirects");
+            }
+            let next = attempt.url();
+            if next.scheme() != "http" && next.scheme() != "https" {
+                return attempt.error("blocked redirect to unsupported scheme");
+            }
+            if let Some(previous) = attempt.previous().last() {
+                if previous.origin() != next.origin() {
+                    return attempt.error("blocked cross-origin redirect");
+                }
+            }
+            attempt.follow()
+        });
+
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(redirect_policy)
             .build()
-            .expect("failed to build reqwest client");
+            .map_err(|error| DomScanError {
+                status: 0,
+                code: Some("SDK_CLIENT_INIT".to_string()),
+                message: error.to_string(),
+                details: None,
+                request_id: None,
+            })?;
+
         let inner = InnerClient {
             api_key: resolved_api_key,
-            base_url: "https://domscan.net".to_string(),
+            base_url: trimmed_base,
             user_agent: "domscan-rust/${SDK_VERSION}".to_string(),
             http_client,
         };
-        Self { inner: Arc::new(inner) }
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
     }
 
 ${accessors}
@@ -1867,6 +2459,7 @@ impl InnerClient {
         for path_param in endpoint.path_params.iter() {
             let value = remaining
                 .remove(path_param)
+                .filter(|v| !v.is_null())
                 .ok_or_else(|| DomScanError {
                     status: 0,
                     code: None,
@@ -1875,8 +2468,23 @@ impl InnerClient {
                     request_id: None,
                 })?;
             let serialized = serialize_query_value(&value);
+            if serialized.is_empty()
+                || serialized == "."
+                || serialized == ".."
+                || serialized
+                    .chars()
+                    .any(|ch| matches!(ch, '/' | '\\\\' | '\\r' | '\\n' | '\\0'))
+            {
+                return Err(DomScanError {
+                    status: 0,
+                    code: Some("SDK_INVALID_PARAM".to_string()),
+                    message: format!("Invalid path parameter: {}", path_param),
+                    details: None,
+                    request_id: None,
+                });
+            }
             let encoded = urlencoding::encode(&serialized);
-            request_path = request_path.replace(&format!(":{}", path_param), encoded.as_ref());
+            request_path = replace_path_param(&request_path, path_param, encoded.as_ref());
         }
 
         let query_payload = if endpoint.has_body {
@@ -1930,6 +2538,12 @@ impl InnerClient {
         })?;
 
         let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let request_id = response
             .headers()
             .get("x-request-id")
@@ -1943,24 +2557,53 @@ impl InnerClient {
             request_id: request_id.clone(),
         })?;
 
-        let payload = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text.clone()));
+        let payload = if text.is_empty() {
+            Value::String(String::new())
+        } else if content_type.contains("json") {
+            serde_json::from_str::<Value>(&text).unwrap_or_else(|_| Value::String(text.clone()))
+        } else {
+            Value::String(text.clone())
+        };
         if status < 400 {
             return Ok(payload);
         }
 
-        let nested = payload.get("error");
+        let error_obj = payload
+            .get("error")
+            .filter(|value| value.is_object())
+            .unwrap_or(&payload);
         Err(DomScanError {
             status,
-            code: nested.and_then(|value| value.get("code")).and_then(Value::as_str).map(|value| value.to_string()),
-            message: nested
-                .and_then(|value| value.get("message"))
+            code: error_obj
+                .get("code")
                 .and_then(Value::as_str)
-                .unwrap_or_else(|| "DomScan request failed")
-                .to_string(),
+                .map(|value| value.to_string()),
+            message: error_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| format!("DomScan request failed with status {}", status)),
             details: Some(payload),
             request_id,
         })
     }
+}
+
+fn replace_path_param(request_path: &str, param: &str, encoded: &str) -> String {
+    let placeholder = format!(":{}", param);
+    let mut replaced = false;
+    request_path
+        .split('/')
+        .map(|segment| {
+            if !replaced && segment == placeholder {
+                replaced = true;
+                encoded
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn serialize_query_value(value: &Value) -> String {
@@ -1971,7 +2614,12 @@ fn serialize_query_value(value: &Value) -> String {
         }
         Value::Number(value) => value.to_string(),
         Value::String(value) => value.clone(),
-        Value::Array(values) => values.iter().map(serialize_query_value).collect::<Vec<_>>().join(","),
+        Value::Array(values) => values
+            .iter()
+            .filter(|item| !item.is_null())
+            .map(serialize_query_value)
+            .collect::<Vec<_>>()
+            .join(","),
         Value::Object(_) => value.to_string(),
     }
 }
